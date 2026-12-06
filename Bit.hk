@@ -1,1 +1,42 @@
+[package]
+-> name        => legendaryos-media-writer
+-> version     => 0.1.0
+-> description => LegendaryOS Media Writer — zapis LegendaryOS na pendrive, karty SD i telefony (H# + Silver + TypeScript + Solid.js)
+-> authors     => ["LegendaryOS Team"]
+-> license     => MIT
+-> lang        => h#
 
+[edition]
+-> edition => 2026
+
+[layout]
+-> src => src
+
+[build]
+-> link => static
+
+[dependencies]
+-> silver => newest
+
+[default-build]
+-> profile => release
+-> target  => h#
+-> emit    => bin
+-> run     => false
+
+[hooks]
+-> pre-build => cd frontend && npm install --no-audit --no-fund && npm run build && cd .. && python3 tools/embed.py
+
+[commands]
+-> frontend
+--> run => cd frontend && npm install --no-audit --no-fund && npm run build
+--> description => Zbuduj frontend (TypeScript + Solid.js → frontend/dist/app.js)
+-> watch
+--> run => cd frontend && npm run watch
+--> description => Buduj frontend przy każdej zmianie (z LMW_DEV=1 hot reload podchwyci dist/app.js)
+-> embed
+--> run => python3 tools/embed.py
+--> description => Wbuduj frontend w binarkę (src/assets_gen.h#), odpowiednik `silver embed`
+-> test
+--> run => sh tests/run.sh
+--> description => Testy backendu (zapis na plik, bezpieczeństwo, JSON) i frontendu
