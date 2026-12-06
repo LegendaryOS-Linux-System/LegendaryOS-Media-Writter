@@ -1,0 +1,271 @@
+use "std -> fs" from "fs"
+mod sys
+mod jsn
+mod hk
+mod img
+mod job
+
+;; Telefony i inne urządzenia „z kablem”: wykrywanie (fastboot / adb) i flashowanie PACZKI URZĄDZENIA (flash.hk).
+;; Zasady bezpieczeństwa: (1) nigdy nie odblokowujemy bootloadera — to decyzja właściciela, (2) nazwa urządzenia
+;; (getvar product) musi być na liście paczki, (3) każdy plik musi mieć sumę SHA-256 w [sha256],
+;; (4) nazwy partycji i flagi przechodzą przez białą listę.
+
+pub struct Phone is
+    pub serial:   string
+    pub mode:     string   ;; fastboot | adb | recovery | sideload
+    pub product:  string
+    pub model:    string
+    pub unlocked: string   ;; yes | no | ?
+end
+
+fn getvar(serial: string, name: string) -> string is
+    let out: string = sys::run_err("fastboot -s " + sys::sq(serial) + " getvar " + name)
+    let ls: [string] = sys::lines(out)
+    let mut i: int = 0
+    while i < ls.len() is
+        if ls[i].starts_with(name + ":") is return ls[i][name.len() + 1..ls[i].len()].trim() end
+        i += 1
+    end
+    return ""
+end
+
+pub fn list() -> [Phone] is
+    let mut out: [Phone] = []
+    if sys::have("fastboot") is
+        let ls: [string] = sys::lines(sys::run("fastboot devices"))
+        let mut i: int = 0
+        while i < ls.len() is
+            let f: [string] = ls[i].split("\t")
+            let mut serial: string = f[0].trim()
+            if serial.contains(" ") is serial = serial.split(" ")[0] end
+            i += 1
+            if serial == "" is continue end
+            let unl: string = getvar(serial, "unlocked")
+            out.push(Phone { serial: serial, mode: "fastboot", product: getvar(serial, "product"), model: "", unlocked: if unl == "" then "?" else unl end })
+        end
+    end
+    if sys::have("adb") is
+        let ls: [string] = sys::lines(sys::run("adb devices -l"))
+        let mut i: int = 1
+        while i < ls.len() is
+            let f: [string] = ls[i].split(" ")
+            i += 1
+            if f.len() < 2 is continue end
+            let mut st: string = ""
+            let mut prod: string = ""
+            let mut model: string = ""
+            let mut k: int = 0
+            while k < f.len() is
+                if f[k] == "device" || f[k] == "recovery" || f[k] == "sideload" || f[k] == "unauthorized" is st = f[k] end
+                if f[k].starts_with("product:") is prod = f[k][8..f[k].len()] end
+                if f[k].starts_with("model:") is model = f[k][6..f[k].len()] end
+                k += 1
+            end
+            if st == "" is continue end
+            let mode: string = if st == "device" then "adb" else st end
+            out.push(Phone { serial: f[0], mode: mode, product: prod, model: model, unlocked: "?" })
+        end
+    end
+    return out
+end
+
+pub fn to_json(p: Phone) -> string is
+    let mut o: string = jsn::obj()
+    o = jsn::put_str(o, "serial", p.serial)
+    o = jsn::put_str(o, "mode", p.mode)
+    o = jsn::put_str(o, "product", p.product)
+    o = jsn::put_str(o, "model", p.model)
+    o = jsn::put_str(o, "unlocked", p.unlocked)
+    return o
+end
+
+pub fn list_json() -> string is
+    let ps: [Phone] = list()
+    let mut a: string = jsn::arr()
+    let mut i: int = 0
+    while i < ps.len() is
+        a = jsn::push_raw(a, to_json(ps[i]))
+        i += 1
+    end
+    return a
+end
+
+;; ── paczka urządzenia ──────────────────────────────────────────────────────
+fn safe_ident(s: string) -> bool is
+    if s == "" || s.len() > 40 is return false end
+    let ok: string = "abcdefghijklmnopqrstuvwxyz0123456789_"
+    let mut i: int = 0
+    while i < s.len() is
+        if !ok.contains(s[i..i + 1]) is return false end
+        i += 1
+    end
+    return true
+end
+
+fn safe_rel(p: string) -> bool is
+    if p == "" || p.starts_with("/") || p.contains("..") || p.contains("'") || p.contains("\n") is return false end
+    return true
+end
+
+fn safe_flag(f: string) -> bool is
+    return f == "--disable-verity" || f == "--disable-verification"
+end
+
+;; Rozpakowuje paczkę (katalog lub archiwum tar) do katalogu roboczego; zwraca katalog z flash.hk albo "".
+pub fn open_package(path: string, wd: string) -> string is
+    if fs::is_dir(path) is return path end
+    if !fs::exists(path) is return "" end
+    let bad: string = sys::run("tar -tf " + sys::sq(path) + " | grep -E '(^/|(^|/)\\.\\.(/|$))' | head -n 1").trim()
+    if bad != "" is return "" end
+    let dest: string = sys::path_join(wd, "pkg")
+    sys::run("rm -rf " + sys::sq(dest) + " && mkdir -p " + sys::sq(dest))
+    if !sys::ok("tar -xf " + sys::sq(path) + " -C " + sys::sq(dest) + " --no-same-owner") is return "" end
+    if fs::exists(sys::path_join(dest, "flash.hk")) is return dest end
+    let sub: string = sys::run("ls -1 " + sys::sq(dest) + " | head -n 1").trim()
+    if sub != "" && fs::exists(sys::path_join(sys::path_join(dest, sub), "flash.hk")) is return sys::path_join(dest, sub) end
+    return ""
+end
+
+;; Walidacja manifestu → "" albo komunikat. Nie dotyka urządzenia.
+pub fn validate(dir: string, allow_unchecked: bool) -> string is
+    let mf: string = sys::path_join(dir, "flash.hk")
+    if !fs::exists(mf) is return "brak flash.hk w paczce" end
+    let t: string = fs::read(mf)
+    let method: string = hk::get(t, "package", "method")
+    if method != "fastboot" && method != "adb-sideload" is return "nieznana metoda: '" + method + "' (fastboot | adb-sideload)" end
+    if hk::list(hk::get(t, "package", "products")).len() == 0 is return "paczka nie podaje [package] products — odmawiam flashowania na ślepo" end
+    let fl: [string] = hk::pairs(t, "flash")
+    if fl.len() == 0 is return "[flash] jest puste" end
+    let mut i: int = 0
+    while i < fl.len() is
+        let kv: [string] = fl[i].split("\t")
+        let parts: [string] = kv[1].split(" ")
+        let file: string = parts[0]
+        if method == "fastboot" && !safe_ident(kv[0]) is return "niedozwolona nazwa partycji: " + kv[0] end
+        if !safe_rel(file) is return "niedozwolona ścieżka pliku: " + file end
+        let full: string = sys::path_join(dir, file)
+        if !fs::exists(full) is return "brak pliku z paczki: " + file end
+        let mut k: int = 1
+        while k < parts.len() is
+            if parts[k] != "" && !safe_flag(parts[k]) is return "niedozwolona flaga: " + parts[k] end
+            k += 1
+        end
+        let want: string = hk::get(t, "sha256", file).to_lower()
+        if want == "" && !allow_unchecked is return "brak sumy SHA-256 dla " + file + " w [sha256]" end
+        if want != "" && !img::valid_hex64(want) is return "niepoprawna suma SHA-256 dla " + file end
+        i += 1
+    end
+    return ""
+end
+
+pub fn info_json(dir: string) -> string is
+    let t: string = sys::read_or(sys::path_join(dir, "flash.hk"), "")
+    let mut o: string = jsn::obj()
+    o = jsn::put_str(o, "name", hk::get(t, "package", "name"))
+    o = jsn::put_str(o, "version", hk::get(t, "package", "version"))
+    o = jsn::put_str(o, "arch", hk::get(t, "package", "arch"))
+    o = jsn::put_str(o, "method", hk::get(t, "package", "method"))
+    o = jsn::put_raw(o, "products", jsn::str_array(hk::list(hk::get(t, "package", "products"))))
+    o = jsn::put_bool(o, "wipe", hk::get(t, "options", "wipe") == "true")
+    o = jsn::put_int(o, "files", hk::pairs(t, "flash").len())
+    return o
+end
+
+pub fn steps() -> [string] is
+    return ["inspect|Sprawdzanie paczki i urządzenia", "check|Weryfikacja sum kontrolnych", "flash|Flashowanie", "reboot|Restart urządzenia"]
+end
+
+pub fn flash(s: job::Sink, package: string, serial: string, allow_unchecked: bool) -> int is
+    let wd: string = if s.dir == "" then sys::run("mktemp -d").trim() else s.dir end
+    job::report(s, "inspect", "Sprawdzanie paczki i urządzenia", -1, 0, 0, 0, true)
+    if !safe_serial(serial) is return job::finish_err(s, "niepoprawny numer seryjny urządzenia") end
+    let dir: string = open_package(package, wd)
+    if dir == "" is return job::finish_err(s, "nie można otworzyć paczki (brak flash.hk, uszkodzone archiwum albo niebezpieczne ścieżki)") end
+    let ve: string = validate(dir, allow_unchecked)
+    if ve != "" is return job::finish_err(s, "paczka niepoprawna: " + ve) end
+    let t: string = fs::read(sys::path_join(dir, "flash.hk"))
+    let method: string = hk::get(t, "package", "method")
+    let tool: string = if method == "fastboot" then "fastboot" else "adb" end
+    if !sys::have(tool) is return job::finish_err(s, "brakuje polecenia '" + tool + "' (pakiet android-tools / platform-tools)") end
+    if method == "fastboot" is
+        let prod: string = getvar(serial, "product")
+        if prod == "" is return job::finish_err(s, "urządzenie " + serial + " nie odpowiada we fastboot (kabel? tryb bootloadera?)") end
+        let prods: [string] = hk::list(hk::get(t, "package", "products"))
+        let mut okp: bool = false
+        let mut i: int = 0
+        while i < prods.len() is
+            if prods[i] == prod is okp = true end
+            i += 1
+        end
+        if !okp is return job::finish_err(s, "to urządzenie to '" + prod + "', a paczka jest dla: " + sys::join(prods, ", ") + " — przerwano") end
+        let unl: string = getvar(serial, "unlocked")
+        if unl == "no" is return job::finish_err(s, "bootloader jest ZABLOKOWANY. Odblokuj go sam (fastboot flashing unlock) — Media Writer tego nigdy nie robi, bo kasuje dane.") end
+        job::note(s, "urządzenie: " + prod + " (" + serial + "), bootloader: " + (if unl == "" then "nieznany" else unl end))
+    end
+
+    job::report(s, "check", "Weryfikacja sum kontrolnych", -1, 0, 0, 0, true)
+    let fl: [string] = hk::pairs(t, "flash")
+    let mut i: int = 0
+    while i < fl.len() is
+        let kv: [string] = fl[i].split("\t")
+        let file: string = kv[1].split(" ")[0]
+        let want: string = hk::get(t, "sha256", file).to_lower()
+        if want != "" is
+            let got: string = img::sha256_file(sys::path_join(dir, file))
+            if got != want is return job::finish_err(s, "SUMA SHA-256 NIE ZGADZA SIĘ: " + file + " — nic nie zflashowano") end
+        end
+        i += 1
+    end
+    if job::cancelled(s) is return job::finish_cancelled(s, "Anulowano przed flashowaniem — urządzenie nietknięte") end
+
+    let slot: string = hk::get(t, "options", "slot")
+    let mut n: int = 0
+    while n < fl.len() is
+        let kv: [string] = fl[n].split("\t")
+        let parts: [string] = kv[1].split(" ")
+        let file: string = sys::path_join(dir, parts[0])
+        let pct: int = n * 100 / fl.len()
+        job::report(s, "flash", "Flashowanie: " + kv[0], pct, n, fl.len(), 0, true)
+        let mut cmd: string = ""
+        if method == "fastboot" is
+            cmd = "fastboot -s " + sys::sq(serial)
+            if slot == "all" || slot == "a" || slot == "b" is cmd = cmd + " --slot=" + slot end
+            cmd = cmd + " flash " + kv[0] + " " + sys::sq(file)
+            let mut k: int = 1
+            while k < parts.len() is
+                if parts[k] != "" is cmd = cmd + " " + parts[k] end
+                k += 1
+            end
+        else is
+            cmd = "adb -s " + sys::sq(serial) + " sideload " + sys::sq(file)
+        end
+        job::note(s, "$ " + cmd)
+        let out: string = sys::run_err(cmd + "; echo __rc=$?")
+        job::note(s, out.trim())
+        if !out.contains("__rc=0") is return job::finish_err(s, "flashowanie '" + kv[0] + "' nie powiodło się — zobacz log. Urządzenie może być w stanie niekompletnym; nie restartuj, powtórz flashowanie.") end
+        if job::cancelled(s) is return job::finish_cancelled(s, "Anulowano po części partycji — urządzenie jest w stanie niekompletnym, powtórz flashowanie") end
+        n += 1
+    end
+    if method == "fastboot" is
+        if hk::get(t, "options", "wipe") == "true" is
+            job::note(s, "$ fastboot -w")
+            job::note(s, sys::run_err("fastboot -s " + sys::sq(serial) + " -w").trim())
+        end
+        job::report(s, "reboot", "Restart urządzenia", -1, 0, 0, 0, true)
+        let rb: string = hk::get(t, "options", "reboot")
+        if rb == "" || rb == "system" is sys::run("fastboot -s " + sys::sq(serial) + " reboot") end
+        if rb == "bootloader" is sys::run("fastboot -s " + sys::sq(serial) + " reboot bootloader") end
+    end
+    return job::finish_ok(s, "Zflashowano " + sys::istr(fl.len()) + " elementów", "")
+end
+
+pub fn safe_serial(s: string) -> bool is
+    if s == "" || s.len() > 64 is return false end
+    let ok: string = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:-"
+    let mut i: int = 0
+    while i < s.len() is
+        if !ok.contains(s[i..i + 1]) is return false end
+        i += 1
+    end
+    return true
+end
