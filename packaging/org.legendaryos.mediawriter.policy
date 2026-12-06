@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1.0/policyconfig.dtd">
+<!-- Polkit: zadania uprzywilejowane (zapis na nośnik, formatowanie) uruchamiane przez `pkexec legendaryos-media-writer worker --job DIR`.
+     Ścieżka w exec.path musi odpowiadać miejscu instalacji binarki (domyślnie /tools/bin — układ LegendaryOS). Bez tego pliku
+     pkexec też działa, ale pokazuje ogólny monit „uruchom program jako root” zamiast opisu poniżej. -->
+<policyconfig>
+  <vendor>LegendaryOS</vendor>
+  <vendor_url>https://github.com/LegendaryOS-Linux-System/LegendaryOS-Media-Writter</vendor_url>
+  <action id="org.legendaryos.mediawriter.worker">
+    <description>Write LegendaryOS to a storage device</description>
+    <description xml:lang="pl">Zapis LegendaryOS na nośnik danych</description>
+    <message>Authentication is required to write to a storage device (all its data will be erased)</message>
+    <message xml:lang="pl">Wymagane uwierzytelnienie, aby zapisać dane na nośniku (wszystkie jego dane zostaną skasowane)</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/tools/bin/legendaryos-media-writer</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
+  </action>
+</policyconfig>
