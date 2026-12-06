@@ -1,0 +1,275 @@
+use "std -> fs"      from "fs"
+use "std -> process" from "process"
+mod sys
+mod jsn
+mod disk
+mod img
+mod job
+mod writer
+mod hk
+mod fboot
+mod catalog
+mod cli
+
+;; GUI: okno Silver (H# + TypeScript/Solid.js). Handlery to cienka warstwa nad tymi samymi modułami,
+;; z których korzysta CLI. Zadania uprzywilejowane (zapis, formatowanie) idą przez `pkexec <ta binarka> worker`.
+
+fn jobs_dir() -> string is return sys::path_join(catalog::cache_dir(), "jobs") end
+fn active_file() -> string is return sys::path_join(catalog::cache_dir(), "active") end
+
+fn ok_json() -> string is return jsn::put_bool(jsn::obj(), "ok", true) end
+
+fn err_json(msg: string) -> string is
+    let mut o: string = jsn::obj()
+    o = jsn::put_bool(o, "ok", false)
+    o = jsn::put_str(o, "error", msg)
+    return o
+end
+
+fn tool_flag(o: string, t: string) -> string is
+    return jsn::put_bool(o, t, sys::have(t))
+end
+
+fn app_info(args: string) -> string is
+    let mut tools: string = jsn::obj()
+    let names: [string] = ["xz", "zstd", "gzip", "sfdisk", "mkfs.ext4", "mkfs.vfat", "mkfs.exfat", "udisksctl", "curl", "fastboot", "adb"]
+    let mut i: int = 0
+    while i < names.len() is
+        tools = jsn::put_bool(tools, names[i], sys::have(names[i]))
+        i += 1
+    end
+    let mut o: string = jsn::obj()
+    o = jsn::put_bool(o, "ok", true)
+    o = jsn::put_str(o, "version", cli::version())
+    o = jsn::put_bool(o, "root", sys::is_root())
+    o = jsn::put_bool(o, "pkexec", sys::have("pkexec"))
+    o = jsn::put_raw(o, "tools", tools)
+    o = jsn::put_str(o, "home", sys::home())
+    o = jsn::put_str(o, "downloads", sys::path_join(catalog::cache_dir(), "downloads"))
+    o = jsn::put_str(o, "arch", sys::run("uname -m").trim())
+    return o
+end
+
+fn list_devices(args: string) -> string is
+    let mut o: string = jsn::obj()
+    o = jsn::put_bool(o, "ok", true)
+    o = jsn::put_raw(o, "devices", disk::list_json(jsn::get_bool(args, "all")))
+    return o
+end
+
+fn list_phones(args: string) -> string is
+    let mut o: string = jsn::obj()
+    o = jsn::put_bool(o, "ok", true)
+    o = jsn::put_raw(o, "phones", fboot::list_json())
+    o = jsn::put_bool(o, "fastboot", sys::have("fastboot"))
+    o = jsn::put_bool(o, "adb", sys::have("adb"))
+    return o
+end
+
+fn inspect_image(args: string) -> string is
+    let path: string = jsn::get_str(args, "path")
+    let info: img::Info = img::inspect(path)
+    let mut o: string = img::to_json(info)
+    if info.ok is o = jsn::put_str(o, "expected", img::find_expected(path)) end
+    return o
+end
+
+fn catalog_cached(args: string) -> string is
+    return catalog::cached()
+end
+
+fn package_info(args: string) -> string is
+    let path: string = jsn::get_str(args, "path")
+    if path == "" || !fs::exists(path) is return err_json("brak pliku") end
+    let mut dir: string = ""
+    let mut tmp: string = ""
+    if fs::is_dir(path) is
+        dir = path
+    else is
+        tmp = sys::run("mktemp -d").trim()
+        sys::run("tar -xOf " + sys::sq(path) + " --wildcards '*flash.hk' > " + sys::sq(sys::path_join(tmp, "flash.hk")))
+        dir = tmp
+    end
+    if !fs::exists(sys::path_join(dir, "flash.hk")) || fs::size(sys::path_join(dir, "flash.hk")) == 0 is
+        if tmp != "" is sys::run("rm -rf " + sys::sq(tmp)) end
+        return err_json("to nie jest paczka urządzenia LegendaryOS (brak flash.hk)")
+    end
+    let mut o: string = fboot::info_json(dir)
+    o = jsn::put_bool(o, "ok", true)
+    if tmp != "" is sys::run("rm -rf " + sys::sq(tmp)) end
+    return o
+end
+
+fn plan_preview(args: string) -> string is
+    let mut o: writer::Opts = writer::default_opts()
+    o.image = jsn::get_str(args, "image")
+    o.device = jsn::get_str(args, "device")
+    o.verify = !(jsn::get_raw(args, "verify") == "false")
+    o.persist = jsn::get_str(args, "persist")
+    o.eject = jsn::get_bool(args, "eject")
+    let pl: [string] = writer::plan(o)
+    let mut r: string = jsn::obj()
+    r = jsn::put_bool(r, "ok", true)
+    r = jsn::put_raw(r, "lines", jsn::str_array(pl))
+    return r
+end
+
+;; ── zadania ────────────────────────────────────────────────────────────────
+fn allowed_keys(kind: string) -> [string] is
+    if kind == "write" is return ["image", "device", "verify", "persist", "eject", "expect", "force_internal"] end
+    if kind == "format" is return ["device", "fs", "label", "force_internal"] end
+    if kind == "download" is return ["url", "name", "size", "sha256_url", "sha256"] end
+    if kind == "hash" is return ["image"] end
+    if kind == "flash" is return ["package", "serial"] end
+    if kind == "catalog" is return [] end
+    return []
+end
+
+fn needs_root(kind: string) -> bool is
+    return kind == "write" || kind == "format"
+end
+
+fn is_active() -> bool is
+    let id: string = sys::read_or(active_file(), "").trim()
+    if id == "" is return false end
+    let st: string = sys::read_or(sys::path_join(sys::path_join(jobs_dir(), id), "state.json"), "")
+    let s: string = jsn::get_str(st, "status")
+    return s == "running" || st == ""
+end
+
+fn job_start(args: string) -> string is
+    let kind: string = jsn::get_str(args, "kind")
+    let p: string = jsn::get_raw(args, "params")
+    if kind != "write" && kind != "format" && kind != "download" && kind != "hash" && kind != "flash" && kind != "catalog" is return err_json("nieznany rodzaj zadania") end
+    if is_active() is return err_json("inne zadanie jest w toku") end
+    let keys: [string] = allowed_keys(kind)
+    let mut tsv: string = "kind\t" + kind + "\n"
+    let mut i: int = 0
+    while i < keys.len() is
+        let mut v: string = jsn::get_str(p, keys[i])
+        i += 1
+        if v == "" is continue end
+        if v.contains("\n") || v.contains("\t") || v.contains("\r") is return err_json("niedozwolony znak w polu " + keys[i - 1]) end
+        if v == "true" is v = "1" end
+        if v == "false" is v = "0" end
+        tsv = tsv + keys[i - 1] + "\t" + v + "\n"
+    end
+    ;; wstępna walidacja — użytkownik dostaje błąd od razu, zanim zobaczy okno autoryzacji
+    if kind == "write" is
+        let o: writer::Opts = writer::opts_from_kv(tsv)
+        let info: img::Info = img::inspect(o.image)
+        if !info.ok is return err_json(info.error) end
+        let why: string = disk::check_target(o.device, o.image, o.force_internal)
+        if why != "" is return err_json(why) end
+        if !writer::valid_persist(o.persist) is return err_json("niepoprawny rozmiar partycji danych") end
+    end
+    if kind == "format" is
+        let why: string = disk::check_target(jsn::kv_get(tsv, "device"), "", jsn::kv_get(tsv, "force_internal") == "1")
+        if why != "" is return err_json(why) end
+    end
+    if kind == "flash" is
+        if !fboot::safe_serial(jsn::kv_get(tsv, "serial")) is return err_json("niepoprawny numer seryjny") end
+        if !fs::exists(jsn::kv_get(tsv, "package")) is return err_json("brak paczki urządzenia") end
+    end
+    let id: string = "j" + sys::istr(sys::now_ms())
+    let dir: string = sys::path_join(jobs_dir(), id)
+    sys::run("mkdir -p " + sys::sq(dir) + " && chmod 700 " + sys::sq(dir))
+    fs::write(sys::path_join(dir, "job.tsv"), tsv)
+    let mut cmd: string = sys::sq(sys::self_path()) + " worker --job " + sys::sq(dir)
+    if needs_root(kind) && !sys::is_root() is
+        if !sys::have("pkexec") is return err_json("brak pkexec — uruchom Media Writer jako root (sudo legendaryos-media-writer)") end
+        cmd = "pkexec " + cmd
+    end
+    fs::write(active_file(), id)
+    process::spawn("setsid sh -c " + sys::sq(cmd + " >" + sys::sq(sys::path_join(dir, "worker.log")) + " 2>&1; echo $? > " + sys::sq(sys::path_join(dir, "worker.rc"))) + " >/dev/null 2>&1")
+    let mut o: string = ok_json()
+    o = jsn::put_str(o, "id", id)
+    return o
+end
+
+fn job_cancel(args: string) -> string is
+    let id: string = sys::read_or(active_file(), "").trim()
+    if id == "" is return ok_json() end
+    fs::write(sys::path_join(sys::path_join(jobs_dir(), id), "cancel"), "1")
+    return ok_json()
+end
+
+fn job_state(args: string) -> string is
+    let id: string = sys::read_or(active_file(), "").trim()
+    if id == "" is return jsn::put_raw(ok_json(), "state", "null") end
+    let st: string = sys::read_or(sys::path_join(sys::path_join(jobs_dir(), id), "state.json"), "")
+    if st == "" is return jsn::put_raw(ok_json(), "state", "null") end
+    return jsn::put_raw(ok_json(), "state", st)
+end
+
+fn job_log(args: string) -> string is
+    let id: string = jsn::get_str(args, "id")
+    if id == "" || id.contains("/") || id.contains("..") is return err_json("zły id") end
+    let t: string = sys::run("tail -c 6000 " + sys::sq(sys::path_join(sys::path_join(jobs_dir(), id), "log.txt")))
+    return jsn::put_str(ok_json(), "log", t)
+end
+
+fn open_path(args: string) -> string is
+    let path: string = jsn::get_str(args, "path")
+    if path == "" || !fs::exists(path) is return err_json("brak ścieżki") end
+    let dir: string = if fs::is_dir(path) then path else sys::dirname(path) end
+    sys::run("xdg-open " + sys::sq(dir) + " >/dev/null 2>&1 &")
+    return ok_json()
+end
+
+fn synth_error(dir: string, id: string, msg: string) -> string is
+    let mut o: string = jsn::obj()
+    o = jsn::put_str(o, "id", id)
+    o = jsn::put_str(o, "kind", jsn::kv_get(sys::read_or(sys::path_join(dir, "job.tsv"), ""), "kind"))
+    o = jsn::put_str(o, "status", "error")
+    o = jsn::put_str(o, "step", "error")
+    o = jsn::put_str(o, "message", msg)
+    o = jsn::put_int(o, "pct", -1)
+    sys::write_atomic(sys::path_join(dir, "state.json"), o)
+    return o
+end
+
+;; Co ~400 ms: stan aktywnego zadania → zdarzenie „job” do frontendu.
+fn tick(a: app::App) -> app::App is
+    let id: string = sys::read_or(active_file(), "").trim()
+    if id == "" is return a end
+    let dir: string = sys::path_join(jobs_dir(), id)
+    let mut st: string = sys::read_or(sys::path_join(dir, "state.json"), "")
+    let rc: string = sys::read_or(sys::path_join(dir, "worker.rc"), "").trim()
+    let status: string = jsn::get_str(st, "status")
+    if rc != "" && (st == "" || status == "running") is
+        let msg: string = if rc == "126" || rc == "127" then "Autoryzacja anulowana albo brak uprawnień (pkexec " + rc + ")" else "Proces roboczy zakończył się nieoczekiwanie (kod " + rc + ")" end
+        st = synth_error(dir, id, msg)
+    end
+    if st == "" is return a end
+    app::emit(a, "job", st)
+    let s2: string = jsn::get_str(st, "status")
+    if s2 != "running" is sys::run("rm -f " + sys::sq(active_file())) end
+    return a
+end
+
+pub fn run_gui() -> int is
+    sys::mkdir_p(catalog::cache_dir())
+    let mut a: app::App = app::new("LegendaryOS Media Writer", 980, 700)
+    a = app::set_min_size(a, 820, 600)
+    a = app::load_html(a, "frontend/index.html")
+    a = app::load_css(a, "frontend/style.css")
+    a = app::command(a, "app_info", app_info)
+    a = app::command(a, "list_devices", list_devices)
+    a = app::command(a, "list_phones", list_phones)
+    a = app::command(a, "inspect_image", inspect_image)
+    a = app::command(a, "package_info", package_info)
+    a = app::command(a, "catalog_cached", catalog_cached)
+    a = app::command(a, "plan_preview", plan_preview)
+    a = app::command(a, "job_start", job_start)
+    a = app::command(a, "job_cancel", job_cancel)
+    a = app::command(a, "job_state", job_state)
+    a = app::command(a, "job_log", job_log)
+    a = app::command(a, "open_path", open_path)
+    a = app::load_js(a, ["frontend/dist/app.js"])
+    a = app::set_tick_interval(a, 400)
+    a = app::on_tick(a, tick)
+    if sys::getenv("LMW_DEV", "") == "1" is a = app::enable_hot_reload(a) end
+    app::run(a)
+    return 0
+end
