@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=LegendaryOS Media Writer
+Name[pl]=LegendaryOS Media Writer
+Comment=Write LegendaryOS to USB sticks, SD cards and phones
+Comment[pl]=Zapis LegendaryOS na pendrive, karty SD i telefony
+Exec=/tools/bin/legendaryos-media-writer
+Icon=legendaryos-media-writer
+Terminal=false
+Categories=System;Utility;
+Keywords=usb;iso;flash;fastboot;legendaryos;
