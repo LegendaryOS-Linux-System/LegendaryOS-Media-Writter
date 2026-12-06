@@ -1,0 +1,299 @@
+use "std -> fs" from "fs"
+mod sys
+mod jsn
+mod disk
+mod img
+mod job
+
+;; Rdzeń zapisu: obraz → nośnik, z weryfikacją odczytem, opcjonalną partycją danych (persistence) i wysunięciem.
+;; Ten kod działa w workerze (root). Wszystkie wartości z zewnątrz są walidowane i cytowane przez sys::sq().
+
+pub struct Opts is
+    pub image:          string
+    pub device:         string
+    pub verify:         bool
+    pub persist:        string   ;; "" | "max" | "<N>M" | "<N>G"
+    pub eject:          bool
+    pub expect:         string   ;; oczekiwany sha256 PLIKU obrazu ("" = szukaj obok obrazu)
+    pub force_internal: bool
+    pub dry_run:        bool
+end
+
+pub fn default_opts() -> Opts is
+    return Opts { image: "", device: "", verify: true, persist: "", eject: false, expect: "", force_internal: false, dry_run: false }
+end
+
+;; ── odczyt opcji z pliku zadania (key<TAB>value) ───────────────────────────
+pub fn opts_from_kv(t: string) -> Opts is
+    let mut o: Opts = default_opts()
+    o.image = jsn::kv_get(t, "image")
+    o.device = jsn::kv_get(t, "device")
+    o.verify = jsn::kv_get(t, "verify") != "0"
+    o.persist = jsn::kv_get(t, "persist")
+    o.eject = jsn::kv_get(t, "eject") == "1"
+    o.expect = jsn::kv_get(t, "expect")
+    o.force_internal = jsn::kv_get(t, "force_internal") == "1"
+    o.dry_run = jsn::kv_get(t, "dry_run") == "1"
+    return o
+end
+
+pub fn valid_persist(p: string) -> bool is
+    if p == "" || p == "max" is return true end
+    let n: int = p.len()
+    if n < 2 is return false end
+    let unit: string = p[n - 1..n]
+    if unit != "M" && unit != "G" is return false end
+    let num: string = p[0..n - 1]
+    let digits: string = "0123456789"
+    let mut i: int = 0
+    while i < num.len() is
+        if !digits.contains(num[i..i + 1]) is return false end
+        i += 1
+    end
+    return to_int(num) > 0
+end
+
+;; ── kroki ──────────────────────────────────────────────────────────────────
+pub fn steps_for(o: Opts, comp: string) -> [string] is
+    let mut st: [string] = ["inspect|Sprawdzanie obrazu i nośnika"]
+    st.push("source|Weryfikacja obrazu źródłowego")
+    st.push("unmount|Odmontowanie nośnika")
+    st.push("write|Zapis na nośnik")
+    st.push("sync|Synchronizacja danych")
+    if o.verify is st.push("verify|Weryfikacja zapisu (odczyt zwrotny)") end
+    if o.persist != "" is st.push("persist|Partycja danych (persistence)") end
+    if o.eject is st.push("eject|Bezpieczne wysunięcie") end
+    return st
+end
+
+fn dd_out_flags(dev: string) -> string is
+    if disk::file_target_allowed() && fs::is_file(dev) is return "conv=notrunc,fsync" end
+    return "oflag=direct conv=fsync"
+end
+
+;; Polecenie zapisu (bash). Wyświetlane też użytkownikowi („równoważne polecenie”).
+pub fn write_script(o: Opts, comp: string, raw: string) -> string is
+    return img::stream_cmd(o.image, comp) + " | dd of=" + sys::sq(o.device) + " bs=4M iflag=fullblock " + dd_out_flags(o.device) + " status=progress 2> " + sys::sq(raw)
+end
+
+fn hash_script(o: Opts, comp: string, raw: string, out: string) -> string is
+    return img::stream_cmd(o.image, comp) + " | dd bs=4M iflag=fullblock status=progress 2> " + sys::sq(raw) + " | sha256sum | cut -d' ' -f1 > " + sys::sq(out)
+end
+
+fn readback_script(o: Opts, n: int, raw: string, out: string) -> string is
+    return "dd if=" + sys::sq(o.device) + " bs=4M iflag=count_bytes,fullblock count=" + sys::istr(n) + " status=progress 2> " + sys::sq(raw) + " | sha256sum | cut -d' ' -f1 > " + sys::sq(out)
+end
+
+;; Plan do podglądu (dry-run, GUI „Szczegóły”): lista poleceń, nic nie jest wykonywane.
+pub fn plan(o: Opts) -> [string] is
+    let info: img::Info = img::inspect(o.image)
+    let comp: string = if info.ok then info.comp else "none" end
+    let mut out: [string] = []
+    out.push("# 1. sprawdź: " + o.image + " → " + o.device)
+    out.push("umount -- <wszystkie partycje " + o.device + ">")
+    out.push("wipefs -a " + o.device)
+    out.push(write_script(o, comp, "<dd.log>"))
+    out.push("sync && blockdev --rereadpt " + o.device)
+    if o.verify is out.push(readback_script(o, 0, "<dd.log>", "<hash>") + "   # N = liczba zapisanych bajtów") end
+    if o.persist != "" is out.push("sfdisk --append " + o.device + "   # partycja ext4 LEGENDARY-STATE (" + o.persist + ")") end
+    if o.eject is out.push("udisksctl power-off -b " + o.device) end
+    return out
+end
+
+;; ── główna procedura ───────────────────────────────────────────────────────
+pub fn write_image(s: job::Sink, o: Opts) -> int is
+    let wd: string = if s.dir == "" then sys::run("mktemp -d").trim() else s.dir end
+    let dd1: string = sys::path_join(wd, "dd-write.raw")
+    let dd2: string = sys::path_join(wd, "dd-source.raw")
+    let dd3: string = sys::path_join(wd, "dd-verify.raw")
+    let h1: string = sys::path_join(wd, "hash-source.txt")
+    let h2: string = sys::path_join(wd, "hash-device.txt")
+
+    ;; 1. inspect
+    job::report(s, "inspect", "Sprawdzanie obrazu i nośnika", -1, 0, 0, 0, true)
+    let info: img::Info = img::inspect(o.image)
+    if !info.ok is return job::finish_err(s, info.error) end
+    if !info.hybrid && info.kind == "iso" is job::note(s, "uwaga: ISO bez MBR (nie-hybrydowe) — może nie wystartować z USB (tylko z płyty/VM)") end
+    if !valid_persist(o.persist) is return job::finish_err(s, "niepoprawny rozmiar partycji danych: " + o.persist + " (użyj max, 512M, 8G)") end
+    let why: string = disk::check_target(o.device, o.image, o.force_internal)
+    if why != "" is return job::finish_err(s, why) end
+    let isfile: bool = fs::exists(o.device) && fs::is_file(o.device)
+    if !isfile && !sys::is_root() is return job::finish_err(s, "zapis na urządzenie blokowe wymaga uprawnień roota") end
+    if !sys::have("bash") || !sys::have("dd") || !sys::have("sha256sum") is return job::finish_err(s, "brakuje bash/dd/sha256sum") end
+    let found: disk::Found = if isfile then disk::as_file(o.device) else disk::find(o.device) end
+    if !found.ok is return job::finish_err(s, "nie znaleziono nośnika " + o.device) end
+    if info.raw_size > 0 && found.dev.size > 0 && info.raw_size > found.dev.size is
+        return job::finish_err(s, "obraz (" + sys::human(info.raw_size) + ") jest większy niż nośnik (" + sys::human(found.dev.size) + ")")
+    end
+    job::note(s, "obraz: " + info.name + " (" + info.comp + ", " + sys::human(info.size) + ")  →  " + o.device + " (" + found.dev.name + ", " + sys::human(found.dev.size) + ")")
+    if o.dry_run is
+        let pl: [string] = plan(o)
+        let mut i: int = 0
+        while i < pl.len() is
+            job::note(s, pl[i])
+            i += 1
+        end
+        return job::finish_ok(s, "dry-run: nic nie zostało zapisane", "")
+    end
+    if job::cancelled(s) is return job::finish_cancelled(s, "Anulowano przed zapisem — nośnik nietknięty") end
+
+    ;; 2. source — weryfikacja obrazu
+    job::report(s, "source", "Weryfikacja obrazu źródłowego", -1, 0, 0, 0, true)
+    let mut expect: string = o.expect.to_lower()
+    if expect == "" is expect = img::find_expected(o.image) end
+    if expect != "" && !img::valid_hex64(expect) is return job::finish_err(s, "niepoprawna suma SHA-256: " + expect) end
+    let mut file_sha: string = ""
+    let mut raw_sha: string = ""
+    if info.comp == "none" && (expect != "" || o.verify) is
+        let rc: int = job::run_dd(s, "source", "Weryfikacja obrazu źródłowego", hash_script(o, "none", dd2, h1), dd2, info.size)
+        if rc == 143 is return job::finish_cancelled(s, "Anulowano — nośnik nietknięty") end
+        if rc != 0 is return job::finish_err(s, "nie można odczytać obrazu źródłowego") end
+        file_sha = sys::read_or(h1, "").trim()
+        raw_sha = file_sha
+    else is
+        if expect != "" is
+            file_sha = img::sha256_file(o.image)
+        end
+        if o.verify is
+            let rc: int = job::run_dd(s, "source", "Weryfikacja obrazu źródłowego (rozpakowanie próbne)", hash_script(o, info.comp, dd2, h1), dd2, info.raw_size)
+            if rc == 143 is return job::finish_cancelled(s, "Anulowano — nośnik nietknięty") end
+            if rc != 0 is return job::finish_err(s, "archiwum " + info.comp + " jest uszkodzone — nic nie zapisano") end
+            raw_sha = sys::read_or(h1, "").trim()
+        else is
+            if sys::code(img::stream_cmd(o.image, info.comp) + " | head -c 1 >/dev/null") != 0 is return job::finish_err(s, "nie można rozpakować obrazu") end
+        end
+    end
+    if expect != "" && file_sha != expect is
+        return job::finish_err(s, "SUMA SHA-256 OBRAZU SIĘ NIE ZGADZA (oczekiwano " + expect + ", jest " + file_sha + ") — nic nie zapisano")
+    end
+    if expect != "" is job::note(s, "sha256 obrazu zgodny: " + expect) end
+
+    ;; cel testowy (plik) dostaje rozmiar obrazu dopiero po przejściu weryfikacji źródła
+    if isfile && info.raw_size > 0 is sys::run("truncate -s " + sys::istr(info.raw_size) + " " + sys::sq(o.device)) end
+    ;; 3. unmount
+    job::report(s, "unmount", "Odmontowanie nośnika", -1, 0, 0, 0, true)
+    let um: string = disk::unmount_all(o.device)
+    if um != "" is return job::finish_err(s, um) end
+    if !isfile is sys::run("wipefs -a " + sys::sq(o.device)) end
+    if job::cancelled(s) is return job::finish_cancelled(s, "Anulowano przed zapisem") end
+
+    ;; 4. write
+    let rc: int = job::run_dd(s, "write", "Zapis na nośnik", write_script(o, info.comp, dd1), dd1, info.raw_size)
+    if rc == 143 is return job::finish_cancelled(s, "Anulowano w trakcie zapisu — nośnik jest niekompletny i nie nadaje się do rozruchu. Zapisz obraz ponownie.") end
+    if rc != 0 is
+        let tail: string = sys::run("tail -c 300 " + sys::sq(dd1) + " | tr '\\r' '\\n' | tail -n 3").trim()
+        return job::finish_err(s, "zapis nie powiódł się (kod " + sys::istr(rc) + "): " + tail)
+    end
+    let written: int = job::read_dd_bytes(dd1)
+    if written <= 0 is return job::finish_err(s, "nie można ustalić liczby zapisanych bajtów") end
+
+    ;; 5. sync
+    job::report(s, "sync", "Synchronizacja danych", -1, 0, 0, 0, true)
+    sys::run("sync")
+    if !isfile is
+        sys::run("blockdev --flushbufs " + sys::sq(o.device))
+        sys::run("blockdev --rereadpt " + sys::sq(o.device) + " || partprobe " + sys::sq(o.device))
+        sys::run("udevadm settle --timeout=10")
+    end
+
+    ;; 6. verify
+    if o.verify is
+        sys::run("echo 3 > /proc/sys/vm/drop_caches")
+        let rv: int = job::run_dd(s, "verify", "Weryfikacja zapisu (odczyt zwrotny)", readback_script(o, written, dd3, h2), dd3, written)
+        if rv == 143 is return job::finish_cancelled(s, "Anulowano weryfikację — zapis zakończony, ale niezweryfikowany") end
+        if rv != 0 is return job::finish_err(s, "odczyt zwrotny nośnika nie powiódł się") end
+        let dev_sha: string = sys::read_or(h2, "").trim()
+        if dev_sha != raw_sha is
+            return job::finish_err(s, "WERYFIKACJA NIEUDANA: dane na nośniku różnią się od obrazu (nośnik uszkodzony lub podróbka o fałszywej pojemności). Nie używaj go.")
+        end
+        job::note(s, "weryfikacja OK: sha256 " + dev_sha)
+    end
+
+    ;; 7. persist
+    let mut warn: string = ""
+    if o.persist != "" is
+        job::report(s, "persist", "Partycja danych (persistence)", -1, 0, 0, 0, true)
+        if isfile is
+            warn = "partycja danych pominięta (cel testowy to plik)"
+        else is
+            let pe: string = add_persistence(o.device, o.persist)
+            if pe != "" is warn = "partycja danych nie powstała: " + pe end
+        end
+        if warn != "" is job::note(s, warn) end
+    end
+
+    ;; 8. eject
+    if o.eject is
+        job::report(s, "eject", "Bezpieczne wysunięcie", -1, 0, 0, 0, true)
+        if !isfile is
+            if !sys::ok("udisksctl power-off -b " + sys::sq(o.device)) is
+                if !sys::ok("eject " + sys::sq(o.device)) is job::note(s, "nie udało się wysunąć nośnika automatycznie — wysuń go ręcznie") end
+            end
+        end
+    end
+
+    let mut res: string = jsn::obj()
+    res = jsn::put_int(res, "written", written)
+    res = jsn::put_str(res, "device", o.device)
+    res = jsn::put_bool(res, "verified", o.verify)
+    if raw_sha != "" is res = jsn::put_str(res, "sha256", raw_sha) end
+    if warn != "" is res = jsn::put_str(res, "warning", warn) end
+    let mut msg: string = "Gotowe: zapisano " + sys::human(written)
+    if o.verify is msg = msg + " i zweryfikowano" end
+    return job::finish_ok(s, msg, res)
+end
+
+;; ── persistence: dopisuje partycję ext4 LEGENDARY-STATE za obrazem ─────────
+;; Kontrakt: etykieta LEGENDARY-STATE, ext4 — initramfs LegendaryOS live może ją zamontować jako /state.
+pub fn add_persistence(dev: string, size: string) -> string is
+    if !sys::have("sfdisk") || !sys::have("mkfs.ext4") is return "brakuje sfdisk lub mkfs.ext4" end
+    let d: string = sys::sq(dev)
+    if sys::have("sgdisk") is sys::run("sgdisk -e " + d) end
+    let spec: string = if size == "max" then ",,L" else ", " + size[0..size.len() - 1] + (if size[size.len() - 1..size.len()] == "G" then "GiB" else "MiB") + ",L" end
+    let before: string = sys::run("lsblk -rnp -o PATH,TYPE " + d + " | grep -c ' part'").trim()
+    let r: string = sys::run_err("printf '%s\\n' " + sys::sq(spec) + " | sfdisk --append --no-reread " + d)
+    sys::run("partprobe " + d + "; udevadm settle --timeout=10")
+    let after: string = sys::run("lsblk -rnp -o PATH,TYPE " + d + " | grep -c ' part'").trim()
+    if to_int(after) <= to_int(before) is return "sfdisk nie dodał partycji: " + r.trim() end
+    let np: string = sys::run("lsblk -rnp -o PATH,TYPE " + d + " | grep ' part' | tail -n 1 | cut -d' ' -f1").trim()
+    if np == "" || !sys::safe_dev(np) is return "nie można ustalić nowej partycji" end
+    if !sys::ok("mkfs.ext4 -F -q -L LEGENDARY-STATE " + sys::sq(np)) is return "mkfs.ext4 nie powiódł się na " + np end
+    return ""
+end
+
+;; ── formatowanie / przywracanie nośnika ────────────────────────────────────
+pub fn format_media(s: job::Sink, device: string, fsname: string, label: string, force_internal: bool) -> int is
+    job::report(s, "inspect", "Sprawdzanie nośnika", -1, 0, 0, 0, true)
+    if fsname != "fat32" && fsname != "exfat" && fsname != "ext4" is return job::finish_err(s, "nieznany system plików: " + fsname + " (fat32|exfat|ext4)") end
+    let mut lbl: string = label
+    if lbl == "" is lbl = "LEGENDARY" end
+    if lbl.len() > 11 && fsname == "fat32" is return job::finish_err(s, "etykieta FAT32 ma maks. 11 znaków") end
+    let allowed: string = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
+    let mut i: int = 0
+    while i < lbl.len() is
+        if !allowed.contains(lbl[i..i + 1]) is return job::finish_err(s, "etykieta może zawierać tylko litery, cyfry, _ i -") end
+        i += 1
+    end
+    let why: string = disk::check_target(device, "", force_internal)
+    if why != "" is return job::finish_err(s, why) end
+    if !sys::is_root() is return job::finish_err(s, "formatowanie wymaga uprawnień roota") end
+    let tool: string = if fsname == "fat32" then "mkfs.vfat" elsif fsname == "exfat" then "mkfs.exfat" else "mkfs.ext4" end
+    if !sys::have(tool) || !sys::have("sfdisk") || !sys::have("wipefs") is return job::finish_err(s, "brakuje narzędzi: " + tool + ", sfdisk, wipefs") end
+    job::report(s, "unmount", "Odmontowanie nośnika", -1, 0, 0, 0, true)
+    let um: string = disk::unmount_all(device)
+    if um != "" is return job::finish_err(s, um) end
+    job::report(s, "format", "Tworzenie tablicy partycji i systemu plików", -1, 0, 0, 0, true)
+    let d: string = sys::sq(device)
+    sys::run("wipefs -a " + d)
+    let ptype: string = if fsname == "fat32" then "c" elsif fsname == "exfat" then "7" else "83" end
+    let r: string = sys::run_err("printf 'label: dos\\n,,%s\\n' " + ptype + " | sfdisk " + d)
+    sys::run("partprobe " + d + "; udevadm settle --timeout=10")
+    let part: string = disk::part_path(device, 1)
+    if !sys::ok("test -b " + sys::sq(part)) is return job::finish_err(s, "partycja " + part + " nie powstała: " + r.trim()) end
+    let mk: string = if fsname == "fat32" then "mkfs.vfat -F 32 -n " + sys::sq(lbl) + " " + sys::sq(part)
+        elsif fsname == "exfat" then "mkfs.exfat -L " + sys::sq(lbl) + " " + sys::sq(part)
+        else "mkfs.ext4 -F -q -L " + sys::sq(lbl) + " " + sys::sq(part) end
+    if !sys::ok(mk) is return job::finish_err(s, "tworzenie systemu plików " + fsname + " nie powiodło się") end
+    sys::run("sync")
+    return job::finish_ok(s, "Nośnik sformatowany: " + fsname + " (" + lbl + ")", "")
+end
