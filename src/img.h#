@@ -1,0 +1,188 @@
+use "std -> fs" from "fs"
+mod sys
+mod jsn
+
+;; Obrazy: rozpoznawanie formatu po MAGIC (nie po rozszerzeniu), rozmiar po rozpakowaniu, sumy kontrolne.
+
+pub struct Info is
+    pub ok:       bool
+    pub error:    string
+    pub path:     string
+    pub name:     string
+    pub size:     int       ;; rozmiar pliku
+    pub comp:     string    ;; none | xz | zst | gz | bz2 | zip
+    pub raw_size: int       ;; rozmiar po rozpakowaniu, -1 = nieznany
+    pub kind:     string    ;; iso | disk | tar | unknown
+    pub hybrid:   bool      ;; ma MBR (55AA) → można zapisać jako bootowalny nośnik (dd)
+    pub label:    string    ;; etykieta ISO (volume id)
+end
+
+fn hexhead(path: string, n: int) -> string is
+    return sys::run("head -c " + sys::istr(n) + " " + sys::sq(path) + " | od -An -tx1 | tr -d ' \\n'").trim()
+end
+
+pub fn detect_comp(path: string) -> string is
+    let h: string = hexhead(path, 6)
+    if h.starts_with("fd377a585a00") is return "xz" end
+    if h.starts_with("28b52ffd") is return "zst" end
+    if h.starts_with("1f8b") is return "gz" end
+    if h.starts_with("425a68") is return "bz2" end
+    if h.starts_with("504b0304") is return "zip" end
+    return "none"
+end
+
+;; Polecenie wypisujące STRUMIEŃ surowego obrazu na stdout (rozpakowanie w locie, nic na dysk).
+pub fn stream_cmd(path: string, comp: string) -> string is
+    let p: string = sys::sq(path)
+    if comp == "xz" is return "xz -dc -T0 -- " + p end
+    if comp == "zst" is return "zstd -dc -T0 -- " + p end
+    if comp == "gz" is return "gzip -dc -- " + p end
+    if comp == "bz2" is return "bzip2 -dc -- " + p end
+    return "cat -- " + p
+end
+
+pub fn needed_tool(comp: string) -> string is
+    if comp == "xz" is return "xz" end
+    if comp == "zst" is return "zstd" end
+    if comp == "gz" is return "gzip" end
+    if comp == "bz2" is return "bzip2" end
+    return ""
+end
+
+fn raw_size_of(path: string, comp: string, size: int) -> int is
+    if comp == "none" is return size end
+    if comp == "xz" is
+        let r: string = sys::run("xz --robot --list -- " + sys::sq(path) + " | awk '$1==\"totals\" {print $5}'").trim()
+        if r != "" is return to_int(r) end
+        return -1
+    end
+    if comp == "zst" is
+        let r: string = sys::run("zstd -lv -- " + sys::sq(path) + " | sed -n 's/.*Decompressed Size: .*(\\([0-9]*\\) B).*/\\1/p' | head -n 1").trim()
+        if r != "" is return to_int(r) end
+        return -1
+    end
+    return -1
+end
+
+;; Strumień z nagłówka ISO: czy plain-file zawiera iso9660 (CD001 pod 0x8001) i jaka etykieta.
+fn iso_label(path: string) -> string is
+    let sig: string = sys::run("dd if=" + sys::sq(path) + " bs=1 skip=32769 count=5 2>/dev/null").trim()
+    if sig != "CD001" is return "" end
+    return sys::run("dd if=" + sys::sq(path) + " bs=1 skip=32808 count=32 2>/dev/null | tr -d '\\000' | sed 's/ *$//'").trim()
+end
+
+fn name_kind(name: string) -> string is
+    let n: string = name.to_lower()
+    if n.contains(".iso") is return "iso" end
+    if n.contains(".img") || n.contains(".raw") || n.contains(".bin") is return "disk" end
+    if n.contains(".tar") is return "tar" end
+    return "unknown"
+end
+
+fn bad(path: string, msg: string) -> Info is
+    return Info { ok: false, error: msg, path: path, name: sys::basename(path), size: 0, comp: "none", raw_size: -1, kind: "unknown", hybrid: false, label: "" }
+end
+
+pub fn inspect(path: string) -> Info is
+    if path == "" || !fs::exists(path) is return bad(path, "plik nie istnieje: " + path) end
+    if fs::is_dir(path) is return bad(path, "to katalog, nie plik obrazu") end
+    let size: int = fs::size(path)
+    if size <= 0 is return bad(path, "plik jest pusty") end
+    let comp: string = detect_comp(path)
+    if comp == "zip" is return bad(path, "archiwa .zip nie są obsługiwane jako obraz — wypakuj ISO/IMG albo użyj .xz/.zst/.gz") end
+    let tool: string = needed_tool(comp)
+    if tool != "" && !sys::have(tool) is return bad(path, "obraz jest skompresowany (" + comp + "), a brakuje polecenia '" + tool + "'") end
+    let raw: int = raw_size_of(path, comp, size)
+    let mut kind: string = name_kind(sys::basename(path))
+    let mut hybrid: bool = false
+    let mut label: string = ""
+    if comp == "none" is
+        label = iso_label(path)
+        if label != "" is kind = "iso" end
+        hybrid = hexhead_at(path, 510) == "55aa"
+    else is
+        ;; skompresowany: bootowalność sprawdzamy na pierwszych 512 B strumienia
+        let st: string = sys::run(stream_cmd(path, comp) + " | head -c 512 | od -An -tx1 | tr -d ' \\n'").trim()
+        if st.len() >= 1024 is hybrid = st[1020..1024] == "55aa" end
+    end
+    return Info { ok: true, error: "", path: path, name: sys::basename(path), size: size, comp: comp, raw_size: raw, kind: kind, hybrid: hybrid, label: label }
+end
+
+fn hexhead_at(path: string, off: int) -> string is
+    return sys::run("dd if=" + sys::sq(path) + " bs=1 skip=" + sys::istr(off) + " count=2 2>/dev/null | od -An -tx1 | tr -d ' \\n'").trim()
+end
+
+pub fn to_json(i: Info) -> string is
+    let mut o: string = jsn::obj()
+    o = jsn::put_bool(o, "ok", i.ok)
+    o = jsn::put_str(o, "error", i.error)
+    o = jsn::put_str(o, "path", i.path)
+    o = jsn::put_str(o, "name", i.name)
+    o = jsn::put_int(o, "size", i.size)
+    o = jsn::put_str(o, "sizeText", sys::human(i.size))
+    o = jsn::put_str(o, "comp", i.comp)
+    o = jsn::put_int(o, "rawSize", i.raw_size)
+    if i.raw_size >= 0 is o = jsn::put_str(o, "rawSizeText", sys::human(i.raw_size)) end
+    o = jsn::put_str(o, "kind", i.kind)
+    o = jsn::put_bool(o, "hybrid", i.hybrid)
+    o = jsn::put_str(o, "label", i.label)
+    return o
+end
+
+;; ── sumy kontrolne ─────────────────────────────────────────────────────────
+pub fn sha256_file(path: string) -> string is
+    let r: string = sys::run("sha256sum -- " + sys::sq(path)).trim()
+    if r.len() < 64 is return "" end
+    return r[0..64].to_lower()
+end
+
+pub fn valid_hex64(s: string) -> bool is
+    if s.len() != 64 is return false end
+    let hex: string = "0123456789abcdef"
+    let l: string = s.to_lower()
+    let mut i: int = 0
+    while i < 64 is
+        if !hex.contains(l[i..i + 1]) is return false end
+        i += 1
+    end
+    return true
+end
+
+;; Wyciąga sumę z linii "HASH  nazwa", "HASH *nazwa", "SHA256 (nazwa) = HASH" albo samego HASH.
+pub fn hash_from_line(line: string, fname: string) -> string is
+    let l: string = line.trim()
+    if l == "" is return "" end
+    if l.contains(" = ") is
+        let p: [string] = l.split(" = ")
+        let h: string = p[p.len() - 1].trim().to_lower()
+        if valid_hex64(h) && (fname == "" || l.contains(fname)) is return h end
+        return ""
+    end
+    let f: [string] = l.split(" ")
+    let h: string = f[0].to_lower()
+    if !valid_hex64(h) is return "" end
+    if f.len() == 1 is return h end
+    if fname == "" || l.contains(fname) is return h end
+    return ""
+end
+
+;; Szuka oczekiwanej sumy obok obrazu: <obraz>.sha256[sum], SHA256SUMS, sha256sums.txt, CHECKSUM.
+pub fn find_expected(path: string) -> string is
+    let name: string = sys::basename(path)
+    let dir: string = sys::dirname(path)
+    let cands: [string] = [path + ".sha256", path + ".sha256sum", sys::path_join(dir, "SHA256SUMS"), sys::path_join(dir, "sha256sums.txt"), sys::path_join(dir, "CHECKSUM")]
+    let mut i: int = 0
+    while i < cands.len() is
+        if fs::exists(cands[i]) && fs::is_file(cands[i]) is
+            let ls: [string] = fs::read(cands[i]).split("\n")
+            let mut k: int = 0
+            while k < ls.len() is
+                let h: string = hash_from_line(ls[k], name)
+                if h != "" is return h end
+                k += 1
+            end
+        end
+        i += 1
+    end
+    return ""
+end
