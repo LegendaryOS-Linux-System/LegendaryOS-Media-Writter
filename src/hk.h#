@@ -1,0 +1,57 @@
+mod sys
+
+;; Minimalny parser .hk (format HackerOS/Bit.hk), tylko to, czego potrzebuje Media Writer:
+;;   ! komentarz        [sekcja]        -> klucz => wartość        (wartość = reszta linii; listy: [a, b, c])
+;; Kolejność wpisów jest zachowana (pairs) — plan flashowania wykonuje się w kolejności z pliku.
+
+pub fn pairs(text: string, section: string) -> [string] is
+    let mut out: [string] = []
+    let mut cur: string = ""
+    let ls: [string] = text.split("\n")
+    let mut i: int = 0
+    while i < ls.len() is
+        let l: string = ls[i].trim()
+        i += 1
+        if l == "" || l.starts_with("!") is continue end
+        if l.starts_with("[") && l.ends_with("]") is
+            cur = l[1..l.len() - 1].trim()
+            continue
+        end
+        if cur == section && l.starts_with("->") is
+            let body: string = l[2..l.len()].trim()
+            let p: int = body.index_of("=>")
+            if p > 0 is
+                out.push(body[0..p].trim() + "\t" + body[p + 2..body.len()].trim())
+            end
+        end
+    end
+    return out
+end
+
+pub fn get(text: string, section: string, key: string) -> string is
+    let ps: [string] = pairs(text, section)
+    let mut i: int = 0
+    while i < ps.len() is
+        let kv: [string] = ps[i].split("\t")
+        if kv[0] == key is return kv[1] end
+        i += 1
+    end
+    return ""
+end
+
+;; "[a, b, c]" albo "a" → ["a","b","c"]
+pub fn list(v: string) -> [string] is
+    let mut t: string = v.trim()
+    let mut out: [string] = []
+    if t.starts_with("[") && t.ends_with("]") is t = t[1..t.len() - 1] end
+    if t.trim() == "" is return out end
+    let parts: [string] = t.split(",")
+    let mut i: int = 0
+    while i < parts.len() is
+        let mut x: string = parts[i].trim()
+        if x.len() >= 2 && (x[0..1] == "\"" || x[0..1] == "'") is x = x[1..x.len() - 1] end
+        if x != "" is out.push(x) end
+        i += 1
+    end
+    return out
+end
