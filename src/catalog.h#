@@ -1,0 +1,222 @@
+use "std -> fs" from "fs"
+mod sys
+mod jsn
+mod img
+mod job
+
+;; Katalog wydań LegendaryOS: lista edycji (wbudowana, działa offline) + wydania z GitHub Releases
+;; (obrazy legendaryos-<edycja>-<wersja>-<arch>.<iso|iso.xz|img.xz|lmwpkg.tar.xz>). Pobieranie: tylko https,
+;; wznawianie (-C -), po pobraniu obowiązkowo sprawdzenie SHA-256 z pliku .sha256 obok wydania.
+
+pub fn default_url() -> string is
+    return sys::getenv("LMW_RELEASES_URL", "https://api.github.com/repos/LegendaryOS-Linux-System/LegendaryOS/releases?per_page=10")
+end
+
+pub fn cache_dir() -> string is
+    let x: string = sys::getenv("XDG_CACHE_HOME", sys::path_join(sys::home(), ".cache"))
+    return sys::path_join(x, "legendaryos-media-writer")
+end
+
+fn edition(id: string, name: string, summary: string) -> string is
+    let mut o: string = jsn::obj()
+    o = jsn::put_str(o, "id", id)
+    o = jsn::put_str(o, "name", name)
+    o = jsn::put_str(o, "summary", summary)
+    return o
+end
+
+pub fn editions_json() -> string is
+    let mut a: string = jsn::arr()
+    a = jsn::push_raw(a, edition("plasma", "LegendaryOS Plasma", "KDE Plasma 6 (Wayland) z SDDM"))
+    a = jsn::push_raw(a, edition("xfce", "LegendaryOS Xfce", "Lekki Xfce 4 (X11) z LightDM"))
+    a = jsn::push_raw(a, edition("gnome", "LegendaryOS Gnome", "GNOME (Wayland) z GDM"))
+    a = jsn::push_raw(a, edition("cosmic", "LegendaryOS Cosmic", "COSMIC (Wayland) z cosmic-greeter"))
+    a = jsn::push_raw(a, edition("blue", "LegendaryOS Blue", "Blue Environment (Wayland) z SDDM"))
+    a = jsn::push_raw(a, edition("server", "LegendaryOS Server", "Bez środowiska graficznego: SSH, kontenery, instalator TUI"))
+    a = jsn::push_raw(a, edition("phones", "LegendaryOS Phones", "Wydanie na telefony (aarch64) — flashowanie kablem przez fastboot"))
+    return a
+end
+
+fn ends(n: string, suffix: string) -> bool is return n.ends_with(suffix) end
+
+;; Rozbija nazwę zasobu. Zwraca "edycja\twersja\tarch\tkind" albo "".
+pub fn parse_asset(name: string) -> string is
+    if !name.starts_with("legendaryos-") is return "" end
+    let mut kind: string = ""
+    let mut stem: string = name
+    if ends(name, ".iso.xz") is
+        kind = "image"
+        stem = name[0..name.len() - 7]
+    elsif ends(name, ".iso") is
+        kind = "image"
+        stem = name[0..name.len() - 4]
+    elsif ends(name, ".img.xz") is
+        kind = "image"
+        stem = name[0..name.len() - 7]
+    elsif ends(name, ".img.zst") is
+        kind = "image"
+        stem = name[0..name.len() - 8]
+    elsif ends(name, ".lmwpkg.tar.xz") is
+        kind = "device"
+        stem = name[0..name.len() - 14]
+    elsif ends(name, ".lmwpkg.tar.zst") is
+        kind = "device"
+        stem = name[0..name.len() - 15]
+    else is
+        return ""
+    end
+    let parts: [string] = stem.split("-")
+    if parts.len() < 4 is return "" end
+    let arch: string = parts[parts.len() - 1]
+    if arch != "x86_64" && arch != "aarch64" is return "" end
+    let ed: string = parts[1]
+    let mut ver: string = parts[2]
+    let mut i: int = 3
+    while i < parts.len() - 1 is
+        ver = ver + "-" + parts[i]
+        i += 1
+    end
+    return ed + "\t" + ver + "\t" + arch + "\t" + kind
+end
+
+fn asset_url(assets: [string], name: string) -> string is
+    let mut a: int = 0
+    while a < assets.len() is
+        if jsn::get_str(assets[a], "name") == name is return jsn::get_str(assets[a], "browser_download_url") end
+        a += 1
+    end
+    return ""
+end
+
+fn safe_name(n: string) -> bool is
+    if n == "" || n.len() > 120 is return false end
+    let ok: string = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-"
+    let mut i: int = 0
+    while i < n.len() is
+        if !ok.contains(n[i..i + 1]) is return false end
+        i += 1
+    end
+    return !n.starts_with(".")
+end
+
+;; Z odpowiedzi API (tablica wydań) buduje listę plików do pobrania.
+pub fn releases_from(raw: string) -> string is
+    let mut out: string = jsn::arr()
+    let rels: [string] = jsn::items(raw)
+    let mut r: int = 0
+    while r < rels.len() is
+        let rel: string = rels[r]
+        r += 1
+        if jsn::get_bool(rel, "draft") is continue end
+        let tag: string = jsn::get_str(rel, "tag_name")
+        let pre: bool = jsn::get_bool(rel, "prerelease")
+        let date: string = jsn::get_str(rel, "published_at")
+        let assets: [string] = jsn::items(jsn::get_raw(rel, "assets"))
+        let mut a: int = 0
+        while a < assets.len() is
+            let asset: string = assets[a]
+            a += 1
+            let name: string = jsn::get_str(asset, "name")
+            let meta: string = parse_asset(name)
+            if meta == "" || !safe_name(name) is continue end
+            let url: string = jsn::get_str(asset, "browser_download_url")
+            if !url.starts_with("https://") && !(sys::getenv("LMW_ALLOW_FILE_TARGET", "") == "1" && url.starts_with("file://")) is continue end
+            let m: [string] = meta.split("\t")
+            let mut o: string = jsn::obj()
+            o = jsn::put_str(o, "name", name)
+            o = jsn::put_str(o, "edition", m[0])
+            o = jsn::put_str(o, "version", m[1])
+            o = jsn::put_str(o, "arch", m[2])
+            o = jsn::put_str(o, "kind", m[3])
+            o = jsn::put_str(o, "tag", tag)
+            o = jsn::put_bool(o, "prerelease", pre)
+            o = jsn::put_str(o, "date", date)
+            o = jsn::put_str(o, "url", url)
+            o = jsn::put_int(o, "size", jsn::get_int(asset, "size"))
+            o = jsn::put_str(o, "sizeText", sys::human(jsn::get_int(asset, "size")))
+            o = jsn::put_str(o, "sha256Url", asset_url(assets, name + ".sha256"))
+            out = jsn::push_raw(out, o)
+        end
+    end
+    return out
+end
+
+pub fn cache_file() -> string is return sys::path_join(cache_dir(), "releases.json") end
+
+;; Pobiera listę wydań (curl, krótki timeout). Źródło: LMW_RELEASES_FILE → sieć → cache. Zwraca JSON katalogu.
+pub fn fetch(offline: bool) -> string is
+    sys::mkdir_p(cache_dir())
+    let mut raw: string = ""
+    let mut source: string = "none"
+    let mut err: string = ""
+    let local: string = sys::getenv("LMW_RELEASES_FILE", "")
+    if local != "" is
+        raw = sys::read_or(local, "")
+        source = "file"
+    elsif !offline is
+        if !sys::have("curl") is
+            err = "brak curl"
+        else is
+            raw = sys::run("curl -fsSL --proto =https --max-time 12 -H 'Accept: application/vnd.github+json' -H 'User-Agent: legendaryos-media-writer' " + sys::sq(default_url()))
+            if raw.trim() != "" is
+                source = "online"
+                sys::write_atomic(cache_file(), raw)
+            else is
+                err = "nie udało się połączyć z GitHubem"
+            end
+        end
+    end
+    if raw.trim() == "" && fs::exists(cache_file()) is
+        raw = fs::read(cache_file())
+        source = "cache"
+    end
+    let rel: string = if raw.trim() == "" then jsn::arr() else releases_from(raw) end
+    let mut o: string = jsn::obj()
+    o = jsn::put_raw(o, "editions", editions_json())
+    o = jsn::put_raw(o, "releases", rel)
+    o = jsn::put_str(o, "source", source)
+    o = jsn::put_str(o, "error", err)
+    return o
+end
+
+pub fn cached() -> string is
+    return fetch(true)
+end
+
+;; ── pobieranie ─────────────────────────────────────────────────────────────
+pub fn download(s: job::Sink, url: string, name: string, size: int, sha_url: string, expect: string) -> int is
+    job::report(s, "download", "Pobieranie " + name, 0, 0, size, 0, true)
+    if !safe_name(name) is return job::finish_err(s, "niedozwolona nazwa pliku: " + name) end
+    let file_ok: bool = sys::getenv("LMW_ALLOW_FILE_TARGET", "") == "1" && url.starts_with("file://")
+    if !url.starts_with("https://") && !file_ok is return job::finish_err(s, "dozwolone są tylko adresy https://") end
+    if !sys::have("curl") is return job::finish_err(s, "brak curl") end
+    let dir: string = sys::path_join(cache_dir(), "downloads")
+    sys::mkdir_p(dir)
+    let dest: string = sys::path_join(dir, name)
+    let part: string = dest + ".part"
+    let proto: string = if file_ok then "=https,file" else "=https" end
+    let wd: string = if s.dir == "" then sys::run("mktemp -d").trim() else s.dir end
+    let rc: int = job::run_proc(s, "download", "Pobieranie " + name, "curl -fL --proto " + proto + " --retry 3 --retry-delay 2 -C - -o " + sys::sq(part) + " " + sys::sq(url), sys::path_join(wd, "curl.raw"), part, size)
+    if rc == 143 is return job::finish_cancelled(s, "Pobieranie przerwane (plik częściowy zachowany do wznowienia)") end
+    if rc != 0 is return job::finish_err(s, "pobieranie nie powiodło się (curl kod " + sys::istr(rc) + ")") end
+    sys::run("mv -f " + sys::sq(part) + " " + sys::sq(dest))
+    job::report(s, "check", "Sprawdzanie sumy SHA-256", -1, 0, 0, 0, true)
+    let mut want: string = expect.to_lower()
+    if want == "" && sha_url != "" is
+        let txt: string = sys::run("curl -fsSL --proto " + proto + " --max-time 15 " + sys::sq(sha_url))
+        want = img::hash_from_line(txt.split("\n")[0], "")
+    end
+    if want == "" is
+        sys::run("rm -f " + sys::sq(dest))
+        return job::finish_err(s, "brak sumy SHA-256 dla tego wydania — odmawiam użycia niezweryfikowanego pliku")
+    end
+    let got: string = img::sha256_file(dest)
+    if got != want is
+        sys::run("rm -f " + sys::sq(dest))
+        return job::finish_err(s, "SUMA SHA-256 SIĘ NIE ZGADZA — plik usunięty (oczekiwano " + want + ", jest " + got + ")")
+    end
+    let mut res: string = jsn::obj()
+    res = jsn::put_str(res, "path", dest)
+    res = jsn::put_str(res, "sha256", got)
+    return job::finish_ok(s, "Pobrano i zweryfikowano: " + name, res)
+end
