@@ -1,0 +1,177 @@
+use "std -> fs" from "fs"
+use "std -> process" from "process"
+mod sys
+mod jsn
+
+;; Zadanie = jeden długi proces (pobranie, hash, zapis, formatowanie, flashowanie).
+;; Worker (często root, uruchomiony przez pkexec) zapisuje stan do <katalog zadania>/state.json (atomowo),
+;; a GUI (zwykły użytkownik) tylko go czyta i wysyła do frontendu jako zdarzenie „job”.
+;; dir == "" → tryb CLI: stan jest drukowany na stdout.
+
+pub struct Sink is
+    pub dir:      string
+    pub kind:     string
+    pub id:       string
+    pub steps:    [string]   ;; "id|etykieta"
+    pub start_ms: int
+end
+
+pub fn new_sink(dir: string, kind: string, steps: [string]) -> Sink is
+    let id: string = sys::basename(dir)
+    return Sink { dir: dir, kind: kind, id: id, steps: steps, start_ms: sys::now_ms() }
+end
+
+fn step_index(s: Sink, step: string) -> int is
+    let mut i: int = 0
+    while i < s.steps.len() is
+        let p: [string] = s.steps[i].split("|")
+        if p[0] == step is return i end
+        i += 1
+    end
+    return 0
+end
+
+fn steps_json(s: Sink) -> string is
+    let mut a: string = jsn::arr()
+    let mut i: int = 0
+    while i < s.steps.len() is
+        let p: [string] = s.steps[i].split("|")
+        let mut o: string = jsn::obj()
+        o = jsn::put_str(o, "id", p[0])
+        o = jsn::put_str(o, "label", p[1])
+        a = jsn::push_raw(a, o)
+        i += 1
+    end
+    return a
+end
+
+pub fn state_json(s: Sink, status: string, step: string, label: string, pct: int, done: int, total: int, speed: int, message: string, result: string) -> string is
+    let elapsed: int = (sys::now_ms() - s.start_ms) / 1000
+    let mut eta: int = -1
+    if speed > 0 && total > done is eta = (total - done) / speed end
+    let mut o: string = jsn::obj()
+    o = jsn::put_str(o, "id", s.id)
+    o = jsn::put_str(o, "kind", s.kind)
+    o = jsn::put_str(o, "status", status)
+    o = jsn::put_str(o, "step", step)
+    o = jsn::put_int(o, "stepIndex", step_index(s, step))
+    o = jsn::put_raw(o, "steps", steps_json(s))
+    o = jsn::put_str(o, "label", label)
+    o = jsn::put_int(o, "pct", pct)
+    o = jsn::put_int(o, "done", done)
+    o = jsn::put_int(o, "total", total)
+    o = jsn::put_int(o, "speed", speed)
+    o = jsn::put_int(o, "eta", eta)
+    o = jsn::put_int(o, "elapsed", elapsed)
+    o = jsn::put_str(o, "message", message)
+    if result != "" is o = jsn::put_raw(o, "result", result) end
+    return o
+end
+
+fn put(s: Sink, json: string) is
+    if s.dir != "" is
+        sys::write_atomic(sys::path_join(s.dir, "state.json"), json)
+    end
+end
+
+;; echo=true → w trybie CLI wypisz linię (GUI ignoruje).
+pub fn report(s: Sink, step: string, label: string, pct: int, done: int, total: int, speed: int, echo: bool) is
+    put(s, state_json(s, "running", step, label, pct, done, total, speed, "", ""))
+    if s.dir == "" && echo is
+        let mut line: string = "  [" + step + "] " + label
+        if pct >= 0 is line = line + "  " + sys::istr(pct) + "%" end
+        if total > 0 is line = line + "  (" + sys::human(done) + " / " + sys::human(total) + ")" end
+        if speed > 0 is line = line + "  " + sys::human(speed) + "/s" end
+        write(line)
+    end
+end
+
+pub fn note(s: Sink, line: string) is
+    if s.dir != "" is
+        fs::append(sys::path_join(s.dir, "log.txt"), line + "\n")
+    else is
+        write("  " + line)
+    end
+end
+
+pub fn cancelled(s: Sink) -> bool is
+    if s.dir == "" is return false end
+    return fs::exists(sys::path_join(s.dir, "cancel"))
+end
+
+pub fn finish_ok(s: Sink, message: string, result: string) -> int is
+    put(s, state_json(s, "done", "done", message, 100, 0, 0, 0, message, result))
+    if s.dir == "" is write("✓ " + message) end
+    return 0
+end
+
+pub fn finish_err(s: Sink, message: string) -> int is
+    put(s, state_json(s, "error", "error", message, -1, 0, 0, 0, message, ""))
+    if s.dir == "" is write("✗ " + message) else is note(s, "BŁĄD: " + message) end
+    return 1
+end
+
+pub fn finish_cancelled(s: Sink, message: string) -> int is
+    put(s, state_json(s, "cancelled", "cancelled", message, -1, 0, 0, 0, message, ""))
+    if s.dir == "" is write("⚠ " + message) end
+    return 130
+end
+
+;; ── uruchamianie długiego procesu z odczytem postępu dd i obsługą anulowania ──
+;; script: kod bash, w którym dd pisze stderr do `raw`. Zwraca kod wyjścia (143 = anulowano).
+pub fn run_dd(s: Sink, step: string, label: string, script: string, raw: string, total: int) -> int is
+    return run_proc(s, step, label, script, raw, "", total)
+end
+
+;; Jak run_dd, ale postęp może iść z rozmiaru pliku (size_file != ""), np. pobieranie do <plik>.part.
+pub fn run_proc(s: Sink, step: string, label: string, script: string, raw: string, size_file: string, total: int) -> int is
+    let base: string = if s.dir == "" then sys::run("mktemp -d").trim() else s.dir end
+    let rcf: string = sys::path_join(base, step + ".rc")
+    let pidf: string = sys::path_join(base, step + ".pid")
+    sys::run("rm -f " + sys::sq(rcf) + " " + sys::sq(pidf) + " " + sys::sq(raw) + " && : > " + sys::sq(raw))
+    let wrapper: string = "echo $$ > " + sys::sq(pidf) + "; ( set -o pipefail; " + script + " ); echo $? > " + sys::sq(rcf)
+    process::spawn("setsid bash -c " + sys::sq(wrapper) + " >/dev/null 2>&1")
+    let mut last_done: int = 0
+    let mut last_ms: int = sys::now_ms()
+    let mut speed: int = 0
+    let mut last_echo: int = -1
+    while !fs::exists(rcf) is
+        sys::sleep_ms(400)
+        let mut done: int = 0
+        if size_file != "" is
+            if fs::exists(size_file) is done = fs::size(size_file) end
+        else is
+            done = read_dd_bytes(raw)
+        end
+        let now: int = sys::now_ms()
+        if now - last_ms >= 800 is
+            let inst: int = (done - last_done) * 1000 / (now - last_ms)
+            if speed == 0 is speed = inst else is speed = (speed * 6 + inst * 4) / 10 end
+            if inst < 0 is speed = 0 end
+            last_done = done
+            last_ms = now
+        end
+        let mut pct: int = -1
+        if total > 0 is
+            pct = done * 100 / total
+            if pct > 100 is pct = 100 end
+        end
+        let echo: bool = pct >= 0 && pct / 10 != last_echo
+        if echo is last_echo = pct / 10 end
+        report(s, step, label, pct, done, total, speed, echo)
+        if cancelled(s) is
+            let pid: string = sys::read_or(pidf, "").trim()
+            if pid != "" is sys::run("kill -TERM -- -" + pid + " 2>/dev/null; kill -TERM " + pid + " 2>/dev/null") end
+            sys::sleep_ms(600)
+            return 143
+        end
+    end
+    return to_int(sys::read_or(rcf, "1").trim())
+end
+
+;; Ostatnia liczba bajtów z wyjścia `dd status=progress` ("123456 bytes (…) copied, …").
+pub fn read_dd_bytes(raw: string) -> int is
+    let r: string = sys::run("tail -c 800 " + sys::sq(raw) + " | tr '\\r' '\\n' | grep -E '^[0-9]+ bytes' | tail -n 1 | cut -d' ' -f1").trim()
+    if r == "" is return 0 end
+    return to_int(r)
+end
