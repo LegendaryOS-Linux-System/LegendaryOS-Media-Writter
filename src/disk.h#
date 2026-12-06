@@ -1,0 +1,279 @@
+use "std -> fs" from "fs"
+mod sys
+mod jsn
+
+;; Nośniki blokowe: wyliczanie (lsblk), klasyfikacja bezpieczeństwa, odmontowanie.
+;; Zasada naczelna: dysku systemowego (ani żadnego, z którego działa bieżący system lub nośnik live)
+;; NIGDY nie da się wybrać jako celu zapisu — blokuje to zarówno GUI, jak i worker (root) niezależnie od GUI.
+
+pub struct Device is
+    pub path:      string
+    pub name:      string      ;; czytelna nazwa: „SanDisk Ultra”
+    pub vendor:    string
+    pub model:     string
+    pub size:      int
+    pub tran:      string      ;; usb | sata | nvme | mmc | virtio | ...
+    pub kind:      string      ;; usb | sd | nvme | sata | virtual | file | other
+    pub removable: bool
+    pub readonly:  bool
+    pub system:    bool        ;; zawiera system / nośnik live / zamontowane /boot, /home...
+    pub why:       string      ;; powód oznaczenia system
+    pub mounts:    [string]    ;; punkty montowania jego partycji
+    pub parts:     int
+    pub labels:    string      ;; etykiety partycji (do pokazania „co tu jest”)
+end
+
+pub struct Row is
+    pub path:   string
+    pub typ:    string
+    pub size:   int
+    pub rm:     bool
+    pub hot:    bool
+    pub ro:     bool
+    pub tran:   string
+    pub vendor: string
+    pub model:  string
+    pub pkname: string
+    pub mount:  string
+    pub label:  string
+    pub fstype: string
+end
+
+pub struct Found is
+    pub ok:  bool
+    pub dev: Device
+end
+
+fn empty_device() -> Device is
+    let m: [string] = []
+    return Device { path: "", name: "", vendor: "", model: "", size: 0, tran: "", kind: "other", removable: false, readonly: false,
+        system: false, why: "", mounts: m, parts: 0, labels: "" }
+end
+
+;; ── lsblk ─────────────────────────────────────────────────────────────────
+pub fn parse_rows(text: string) -> [Row] is
+    let mut out: [Row] = []
+    let ls: [string] = text.split("\n")
+    let mut i: int = 0
+    while i < ls.len() is
+        let l: string = ls[i]
+        i += 1
+        if l.trim() == "" is continue end
+        let f: [string] = l.split(" ")
+        if f.len() < 13 is continue end
+        out.push(Row { path: sys::unescape_x(f[0]), typ: f[1], size: to_int(f[2]), rm: f[3] == "1", hot: f[4] == "1", ro: f[5] == "1",
+            tran: f[6], vendor: sys::unescape_x(f[7]).trim(), model: sys::unescape_x(f[8]).trim(), pkname: sys::unescape_x(f[9]),
+            mount: sys::unescape_x(f[10]), label: sys::unescape_x(f[11]), fstype: f[12] })
+    end
+    return out
+end
+
+pub fn read_rows() -> [Row] is
+    return parse_rows(sys::run("lsblk -rnbp -o PATH,TYPE,SIZE,RM,HOTPLUG,RO,TRAN,VENDOR,MODEL,PKNAME,MOUNTPOINT,LABEL,FSTYPE"))
+end
+
+;; Dysk najwyższego poziomu, do którego należy wiersz (przez PKNAME: partycja → dysk, lvm/crypt → partycja → dysk).
+pub fn top_of(rows: [Row], path: string) -> string is
+    let mut cur: string = path
+    let mut guard: int = 0
+    while guard < 12 is
+        let mut parent: string = ""
+        let mut i: int = 0
+        while i < rows.len() is
+            if rows[i].path == cur is parent = rows[i].pkname end
+            i += 1
+        end
+        if parent == "" is return cur end
+        cur = parent
+        guard += 1
+    end
+    return cur
+end
+
+;; Czy punkt montowania wskazuje na system działający / nośnik live?
+pub fn critical_mount(m: string) -> bool is
+    if m == "" is return false end
+    if m == "/" || m == "/boot" || m == "/boot/efi" || m == "/efi" || m == "/usr" || m == "/var" || m == "/home" || m == "/nix" is return true end
+    if m == "/system" || m == "/state" || m == "/packages" || m == "/tools" || m == "[SWAP]" is return true end
+    if m.starts_with("/boot/") || m.starts_with("/run/initramfs") || m.starts_with("/run/live") || m.starts_with("/run/rootfsbase") is return true end
+    if m == "/cdrom" || m == "/run/archiso/bootmnt" is return true end
+    return false
+end
+
+fn kind_of(path: string, tran: string) -> string is
+    if path.starts_with("/dev/mmcblk") is return "sd" end
+    if tran == "usb" is return "usb" end
+    if path.starts_with("/dev/nvme") || tran == "nvme" is return "nvme" end
+    if tran == "sata" || tran == "ata" || tran == "sas" is return "sata" end
+    if tran == "virtio" || path.starts_with("/dev/vd") is return "virtual" end
+    return "other"
+end
+
+;; Buduje listę dysków z wierszy lsblk. all=false → tylko wymienne i nie-systemowe (to, co wolno pokazać domyślnie).
+pub fn build(rows: [Row], all: bool) -> [Device] is
+    let mut out: [Device] = []
+    let mut i: int = 0
+    while i < rows.len() is
+        let r: Row = rows[i]
+        i += 1
+        if r.typ != "disk" is continue end
+        if r.path.starts_with("/dev/loop") || r.path.starts_with("/dev/ram") || r.path.starts_with("/dev/zram") || r.path.starts_with("/dev/nbd") is continue end
+        if r.size <= 0 is continue end
+        let mut d: Device = empty_device()
+        d.path = r.path
+        d.vendor = r.vendor
+        d.model = r.model
+        d.size = r.size
+        d.tran = r.tran
+        d.readonly = r.ro
+        d.kind = kind_of(r.path, r.tran)
+        d.removable = r.rm || r.hot || r.tran == "usb"
+        let nm: string = (r.vendor + " " + r.model).trim()
+        if nm == "" is d.name = sys::basename(r.path) else is d.name = nm end
+        let mut k: int = 0
+        let mut lbl: [string] = []
+        while k < rows.len() is
+            let c: Row = rows[k]
+            k += 1
+            if c.path == r.path is
+                if critical_mount(c.mount) is
+                    d.system = true
+                    d.why = c.mount
+                end
+                if c.mount != "" is d.mounts.push(c.mount) end
+                continue
+            end
+            if top_of(rows, c.path) == r.path is
+                if c.typ == "part" is d.parts += 1 end
+                if c.mount != "" is
+                    d.mounts.push(c.mount)
+                    if critical_mount(c.mount) is
+                        d.system = true
+                        d.why = c.mount
+                    end
+                end
+                if c.label != "" is lbl.push(c.label) end
+            end
+        end
+        d.labels = sys::join(lbl, ", ")
+        if all || (d.removable && !d.system) is out.push(d) end
+    end
+    return out
+end
+
+pub fn list(all: bool) -> [Device] is
+    return build(read_rows(), all)
+end
+
+pub fn find(path: string) -> Found is
+    let all: [Device] = list(true)
+    let mut i: int = 0
+    while i < all.len() is
+        if all[i].path == path is return Found { ok: true, dev: all[i] } end
+        i += 1
+    end
+    return Found { ok: false, dev: empty_device() }
+end
+
+;; Tryb testowy: zwykły plik jako „nośnik” (LMW_ALLOW_FILE_TARGET=1). Nigdy nie jest widoczny na liście.
+pub fn file_target_allowed() -> bool is
+    return sys::getenv("LMW_ALLOW_FILE_TARGET", "") == "1"
+end
+
+pub fn as_file(path: string) -> Found is
+    let mut d: Device = empty_device()
+    d.path = path
+    d.name = sys::basename(path)
+    d.kind = "file"
+    d.removable = true
+    d.size = fs::size(path)
+    return Found { ok: true, dev: d }
+end
+
+;; ── JSON ───────────────────────────────────────────────────────────────────
+pub fn to_json(d: Device) -> string is
+    let mut o: string = jsn::obj()
+    o = jsn::put_str(o, "path", d.path)
+    o = jsn::put_str(o, "name", d.name)
+    o = jsn::put_str(o, "vendor", d.vendor)
+    o = jsn::put_str(o, "model", d.model)
+    o = jsn::put_int(o, "size", d.size)
+    o = jsn::put_str(o, "sizeText", sys::human(d.size))
+    o = jsn::put_str(o, "tran", d.tran)
+    o = jsn::put_str(o, "kind", d.kind)
+    o = jsn::put_bool(o, "removable", d.removable)
+    o = jsn::put_bool(o, "readonly", d.readonly)
+    o = jsn::put_bool(o, "system", d.system)
+    o = jsn::put_str(o, "why", d.why)
+    o = jsn::put_raw(o, "mounts", jsn::str_array(d.mounts))
+    o = jsn::put_int(o, "parts", d.parts)
+    o = jsn::put_str(o, "labels", d.labels)
+    return o
+end
+
+pub fn list_json(all: bool) -> string is
+    let ds: [Device] = list(all)
+    let mut a: string = jsn::arr()
+    let mut i: int = 0
+    while i < ds.len() is
+        a = jsn::push_raw(a, to_json(ds[i]))
+        i += 1
+    end
+    return a
+end
+
+;; ── bezpieczeństwo ─────────────────────────────────────────────────────────
+;; Zwraca "" gdy cel jest dozwolony, w przeciwnym razie powód odmowy.
+;; force_internal: zezwala na dyski niewymienne (po jawnym potwierdzeniu użytkownika) — nigdy na systemowe.
+pub fn check_target(path: string, image: string, force_internal: bool) -> string is
+    if disk_is_file(path) is
+        if !file_target_allowed() is return "cel jest zwykłym plikiem (dozwolone tylko z LMW_ALLOW_FILE_TARGET=1)" end
+        return ""
+    end
+    if !sys::safe_dev(path) is return "niepoprawna ścieżka urządzenia: " + path end
+    let f: Found = find(path)
+    if !f.ok is return "nie znaleziono dysku " + path + " (to musi być całe urządzenie, nie partycja)" end
+    let d: Device = f.dev
+    if d.readonly is return d.path + " jest tylko do odczytu (przełącznik blokady zapisu?)" end
+    if d.system is return d.path + " zawiera działający system lub nośnik live (" + d.why + ") — zapis zablokowany" end
+    if !d.removable && !force_internal is return d.path + " nie jest nośnikiem wymiennym (" + d.name + ", " + sys::human(d.size) + "); użyj --force-internal i potwierdź ręcznie" end
+    if image != "" && fs::exists(image) is
+        let src: string = sys::run("findmnt -n -o SOURCE --target " + sys::sq(image)).trim()
+        if src != "" && src.starts_with("/dev/") is
+            let rows: [Row] = read_rows()
+            if top_of(rows, src) == d.path is return "obraz leży na dysku docelowym (" + src + ") — zapis by go zniszczył" end
+        end
+    end
+    return ""
+end
+
+fn disk_is_file(path: string) -> bool is
+    return fs::exists(path) && fs::is_file(path)
+end
+
+;; Odmontowuje wszystkie partycje dysku. Zwraca "" lub komunikat błędu.
+pub fn unmount_all(path: string) -> string is
+    if disk_is_file(path) is return "" end
+    let out: string = sys::run("lsblk -rnp -o PATH,MOUNTPOINT " + sys::sq(path))
+    let ls: [string] = sys::lines(out)
+    let mut i: int = 0
+    while i < ls.len() is
+        let f: [string] = ls[i].split(" ")
+        i += 1
+        if f.len() < 2 is continue end
+        let mp: string = sys::unescape_x(f[1])
+        if mp == "" is continue end
+        if !sys::ok("umount -- " + sys::sq(mp)) is
+            if !sys::ok("umount -l -- " + sys::sq(mp)) is return "nie można odmontować " + mp + " (zajęty?)" end
+        end
+    end
+    return ""
+end
+
+;; Nazwa n-tej partycji dysku (sda → sda1, nvme0n1 → nvme0n1p1, mmcblk0 → mmcblk0p1).
+pub fn part_path(dev: string, n: int) -> string is
+    let last: string = dev[dev.len() - 1..dev.len()]
+    let digits: string = "0123456789"
+    if digits.contains(last) is return dev + "p" + sys::istr(n) end
+    return dev + sys::istr(n)
+end
