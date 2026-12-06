@@ -1,0 +1,24 @@
+use "bit -> silver" from "silver"
+use "std -> env" from "env"
+mod sys
+mod jsn
+mod disk
+mod img
+mod job
+mod writer
+mod hk
+mod fboot
+mod catalog
+mod cli
+mod gui
+mod assets_gen
+
+;; LegendaryOS Media Writer — bez argumentów: GUI (Silver); z argumentami: CLI/worker (to samo, co GUI uruchamia przez pkexec).
+fn main() -> int is
+    let a: [string] = env::args()
+    if a.len() > 1 is
+        return cli::run(a[1..a.len()])
+    end
+    assets_gen::install()
+    return gui::run_gui()
+end
