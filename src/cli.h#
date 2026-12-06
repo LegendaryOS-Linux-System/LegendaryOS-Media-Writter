@@ -1,0 +1,293 @@
+use "std -> fs" from "fs"
+use "std -> env" from "env"
+mod sys
+mod jsn
+mod disk
+mod img
+mod job
+mod writer
+mod hk
+mod fboot
+mod catalog
+
+;; Wiersz poleceń + worker. Ten sam kod obsługuje GUI (zadania uruchamiane jako `worker --job DIR`)
+;; i skrypty (`legendaryos-media-writer write obraz.iso /dev/sdX --yes`).
+
+pub fn version() -> string is return "0.1.0" end
+
+fn value_opts() -> [string] is
+    return ["--persist", "--sha256", "--fs", "--label", "--out", "--serial", "--job", "--name", "--url", "--edition", "--arch"]
+end
+
+fn has_flag(a: [string], f: string) -> bool is
+    let mut i: int = 0
+    while i < a.len() is
+        if a[i] == f is return true end
+        i += 1
+    end
+    return false
+end
+
+fn opt(a: [string], f: string, d: string) -> string is
+    let mut i: int = 0
+    while i + 1 < a.len() is
+        if a[i] == f is return a[i + 1] end
+        i += 1
+    end
+    return d
+end
+
+fn positionals(a: [string]) -> [string] is
+    let vo: [string] = value_opts()
+    let mut out: [string] = []
+    let mut i: int = 0
+    while i < a.len() is
+        let x: string = a[i]
+        if x.starts_with("--") is
+            let mut takes: bool = false
+            let mut k: int = 0
+            while k < vo.len() is
+                if vo[k] == x is takes = true end
+                k += 1
+            end
+            if takes is i += 1 end
+        else is
+            out.push(x)
+        end
+        i += 1
+    end
+    return out
+end
+
+pub fn help() -> int is
+    write("LegendaryOS Media Writer " + version())
+    write("")
+    write("  legendaryos-media-writer                          okno graficzne")
+    write("  legendaryos-media-writer devices [--all] [--json] nośniki (domyślnie tylko wymienne i bezpieczne)")
+    write("  legendaryos-media-writer inspect OBRAZ            format, rozmiar, bootowalność, suma")
+    write("  legendaryos-media-writer catalog [--offline]      dostępne wydania (GitHub Releases / cache)")
+    write("  legendaryos-media-writer download NAZWA --url URL [--sha256 HEX]")
+    write("  legendaryos-media-writer write OBRAZ /dev/sdX [--no-verify] [--persist 8G|max] [--eject]")
+    write("                            [--sha256 HEX] [--dry-run] [--force-internal] [--yes]")
+    write("  legendaryos-media-writer format /dev/sdX [--fs fat32|exfat|ext4] [--label NAZWA] [--yes]")
+    write("  legendaryos-media-writer phones                   urządzenia przez fastboot/adb")
+    write("  legendaryos-media-writer flash PACZKA --serial NR [--yes] [--allow-unchecked]")
+    write("  legendaryos-media-writer doctor                   czego brakuje w systemie")
+    write("")
+    write("Zapis wymaga roota (sudo). Dysk z działającym systemem jest zawsze zablokowany.")
+    return 0
+end
+
+fn confirm(msg: string, yes: bool) -> bool is
+    if yes is return true end
+    write(msg + " Wpisz 'tak' aby kontynuować:")
+    let ans: string = sys::run("head -n 1 </dev/tty").trim()
+    return ans == "tak" || ans == "yes"
+end
+
+pub fn doctor() -> int is
+    let tools: [string] = ["dd", "bash", "sha256sum", "lsblk", "umount", "wipefs", "findmnt", "xz", "zstd", "gzip", "sfdisk", "sgdisk", "mkfs.ext4", "mkfs.vfat", "mkfs.exfat", "udisksctl", "curl", "pkexec", "fastboot", "adb", "tar"]
+    let need: [string] = ["dd", "bash", "sha256sum", "lsblk", "umount", "findmnt"]
+    let mut missing: int = 0
+    let mut i: int = 0
+    while i < tools.len() is
+        let t: string = tools[i]
+        let mut req: bool = false
+        let mut k: int = 0
+        while k < need.len() is
+            if need[k] == t is req = true end
+            k += 1
+        end
+        if sys::have(t) is
+            write("  ✓ " + t)
+        elsif req is
+            write("  ✗ " + t + "   (WYMAGANE)")
+            missing += 1
+        else is
+            write("  · " + t + "   (opcjonalne — brak)")
+        end
+        i += 1
+    end
+    if sys::is_root() is write("  ✓ uruchomiono jako root") else is write("  · nie root — zapis przez pkexec/sudo") end
+    if missing > 0 is return 1 end
+    return 0
+end
+
+fn cli_sink(kind: string, steps: [string]) -> job::Sink is
+    return job::new_sink("", kind, steps)
+end
+
+fn run_write(a: [string]) -> int is
+    let p: [string] = positionals(a)
+    if p.len() < 2 is
+        write("użycie: write OBRAZ /dev/sdX [opcje]")
+        return 2
+    end
+    let mut o: writer::Opts = writer::default_opts()
+    o.image = p[0]
+    o.device = p[1]
+    o.verify = !has_flag(a, "--no-verify")
+    o.persist = opt(a, "--persist", "")
+    o.eject = has_flag(a, "--eject")
+    o.expect = opt(a, "--sha256", "")
+    o.force_internal = has_flag(a, "--force-internal")
+    o.dry_run = has_flag(a, "--dry-run")
+    let info: img::Info = img::inspect(o.image)
+    if !info.ok is
+        write("✗ " + info.error)
+        return 1
+    end
+    let s: job::Sink = cli_sink("write", writer::steps_for(o, info.comp))
+    if !o.dry_run is
+        let why: string = disk::check_target(o.device, o.image, o.force_internal)
+        if why != "" is
+            write("✗ " + why)
+            return 1
+        end
+        let f: disk::Found = if disk::file_target_allowed() && fs::exists(o.device) && fs::is_file(o.device) then disk::as_file(o.device) else disk::find(o.device) end
+        let msg: string = "Wszystkie dane na " + o.device + " (" + f.dev.name + ", " + sys::human(f.dev.size) + ") zostaną NIEODWRACALNIE skasowane."
+        if !confirm(msg, has_flag(a, "--yes")) is
+            write("Przerwano.")
+            return 1
+        end
+    end
+    return writer::write_image(s, o)
+end
+
+fn run_format(a: [string]) -> int is
+    let p: [string] = positionals(a)
+    if p.len() < 1 is
+        write("użycie: format /dev/sdX [--fs fat32|exfat|ext4] [--label NAZWA]")
+        return 2
+    end
+    let force: bool = has_flag(a, "--force-internal")
+    let why: string = disk::check_target(p[0], "", force)
+    if why != "" is
+        write("✗ " + why)
+        return 1
+    end
+    if !confirm("Wszystkie dane na " + p[0] + " zostaną NIEODWRACALNIE skasowane.", has_flag(a, "--yes")) is
+        write("Przerwano.")
+        return 1
+    end
+    let s: job::Sink = cli_sink("format", ["inspect|Sprawdzanie nośnika", "unmount|Odmontowanie", "format|Formatowanie"])
+    return writer::format_media(s, p[0], opt(a, "--fs", "fat32"), opt(a, "--label", ""), force)
+end
+
+;; ── worker: wykonuje zadanie opisane w <job>/job.tsv i raportuje do <job>/state.json ──
+pub fn worker(dir: string) -> int is
+    if !fs::exists(sys::path_join(dir, "job.tsv")) is
+        write("worker: brak " + dir + "/job.tsv")
+        return 2
+    end
+    let links: string = sys::run("find " + sys::sq(dir) + " -maxdepth 1 -type l").trim()
+    if links != "" is
+        write("worker: katalog zadania zawiera dowiązania symboliczne — odmawiam")
+        return 2
+    end
+    let t: string = fs::read(sys::path_join(dir, "job.tsv"))
+    let kind: string = jsn::kv_get(t, "kind")
+    if kind == "write" is
+        let o: writer::Opts = writer::opts_from_kv(t)
+        let info: img::Info = img::inspect(o.image)
+        let s: job::Sink = job::new_sink(dir, "write", writer::steps_for(o, info.comp))
+        return writer::write_image(s, o)
+    end
+    if kind == "format" is
+        let s: job::Sink = job::new_sink(dir, "format", ["inspect|Sprawdzanie nośnika", "unmount|Odmontowanie", "format|Formatowanie"])
+        return writer::format_media(s, jsn::kv_get(t, "device"), jsn::kv_get(t, "fs"), jsn::kv_get(t, "label"), jsn::kv_get(t, "force_internal") == "1")
+    end
+    if kind == "download" is
+        let s: job::Sink = job::new_sink(dir, "download", ["download|Pobieranie", "check|Sprawdzanie sumy SHA-256"])
+        return catalog::download(s, jsn::kv_get(t, "url"), jsn::kv_get(t, "name"), to_int(jsn::kv_get(t, "size")), jsn::kv_get(t, "sha256_url"), jsn::kv_get(t, "sha256"))
+    end
+    if kind == "catalog" is
+        let s: job::Sink = job::new_sink(dir, "catalog", ["catalog|Pobieranie listy wydań"])
+        job::report(s, "catalog", "Pobieranie listy wydań", -1, 0, 0, 0, false)
+        let c: string = catalog::fetch(false)
+        return job::finish_ok(s, "Lista wydań zaktualizowana", c)
+    end
+    if kind == "hash" is
+        let s: job::Sink = job::new_sink(dir, "hash", ["hash|Liczenie SHA-256"])
+        let path: string = jsn::kv_get(t, "image")
+        let size: int = fs::size(path)
+        let out: string = sys::path_join(dir, "hash.txt")
+        let rc: int = job::run_dd(s, "hash", "Liczenie SHA-256", "dd if=" + sys::sq(path) + " bs=4M status=progress 2> " + sys::sq(sys::path_join(dir, "hash.raw")) + " | sha256sum | cut -d' ' -f1 > " + sys::sq(out), sys::path_join(dir, "hash.raw"), size)
+        if rc == 143 is return job::finish_cancelled(s, "Anulowano") end
+        if rc != 0 is return job::finish_err(s, "nie można odczytać pliku") end
+        let mut res: string = jsn::obj()
+        res = jsn::put_str(res, "sha256", sys::read_or(out, "").trim())
+        return job::finish_ok(s, "SHA-256 policzone", res)
+    end
+    if kind == "flash" is
+        let s: job::Sink = job::new_sink(dir, "flash", fboot::steps())
+        return fboot::flash(s, jsn::kv_get(t, "package"), jsn::kv_get(t, "serial"), false)
+    end
+    write("worker: nieznany rodzaj zadania: " + kind)
+    return 2
+end
+
+pub fn run(a: [string]) -> int is
+    let cmd: string = a[0]
+    let rest: [string] = a[1..a.len()]
+    if cmd == "help" || cmd == "--help" || cmd == "-h" is return help() end
+    if cmd == "version" || cmd == "--version" is
+        write(version())
+        return 0
+    end
+    if cmd == "doctor" is return doctor() end
+    if cmd == "devices" is
+        let all: bool = has_flag(rest, "--all")
+        if has_flag(rest, "--json") is
+            write(disk::list_json(all))
+            return 0
+        end
+        let ds: [disk::Device] = disk::list(all)
+        if ds.len() == 0 is write("Brak wymiennych nośników. (--all pokazuje także dyski wewnętrzne)") end
+        let mut i: int = 0
+        while i < ds.len() is
+            let d: disk::Device = ds[i]
+            let tag: string = if d.system then "SYSTEM — zablokowany" elsif d.removable then "wymienny" else "wewnętrzny" end
+            write(d.path + "  " + sys::human(d.size) + "  " + d.name + "  [" + d.kind + ", " + tag + "]" + (if d.labels != "" then "  (" + d.labels + ")" else "" end))
+            i += 1
+        end
+        return 0
+    end
+    if cmd == "inspect" is
+        let p: [string] = positionals(rest)
+        if p.len() < 1 is return help() end
+        let info: img::Info = img::inspect(p[0])
+        write(img::to_json(info))
+        return if info.ok then 0 else 1 end
+    end
+    if cmd == "catalog" is
+        write(catalog::fetch(has_flag(rest, "--offline")))
+        return 0
+    end
+    if cmd == "download" is
+        let p: [string] = positionals(rest)
+        if p.len() < 1 is return help() end
+        let s: job::Sink = job::new_sink("", "download", ["download|Pobieranie", "check|Sprawdzanie sumy SHA-256"])
+        return catalog::download(s, opt(rest, "--url", ""), p[0], 0, "", opt(rest, "--sha256", ""))
+    end
+    if cmd == "write" is return run_write(rest) end
+    if cmd == "format" is return run_format(rest) end
+    if cmd == "phones" is
+        write(fboot::list_json())
+        return 0
+    end
+    if cmd == "flash" is
+        let p: [string] = positionals(rest)
+        if p.len() < 1 is return help() end
+        let serial: string = opt(rest, "--serial", "")
+        if !confirm("Urządzenie " + serial + " zostanie ZAPISANE wskazaną paczką; dane mogą zostać skasowane.", has_flag(rest, "--yes")) is
+            write("Przerwano.")
+            return 1
+        end
+        let s: job::Sink = job::new_sink("", "flash", fboot::steps())
+        return fboot::flash(s, p[0], serial, has_flag(rest, "--allow-unchecked"))
+    end
+    if cmd == "worker" is return worker(opt(rest, "--job", "")) end
+    write("nieznane polecenie: " + cmd)
+    return help()
+end
