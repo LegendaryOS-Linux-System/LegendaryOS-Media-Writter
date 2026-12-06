@@ -1,0 +1,18 @@
+use "std -> env" from "env"
+mod sys
+mod jsn
+mod disk
+mod img
+mod job
+mod writer
+mod hk
+mod fboot
+mod catalog
+mod cli
+
+;; Wejście testowe: ten sam rdzeń co w aplikacji, ale bez GUI/Silvera (kompiluje się samym `h#`).
+fn main() -> int is
+    let a: [string] = env::args()
+    if a.len() < 2 is return cli::help() end
+    return cli::run(a[1..a.len()])
+end
