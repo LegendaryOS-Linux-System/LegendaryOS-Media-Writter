@@ -1,0 +1,262 @@
+use "std -> fs" from "fs"
+
+;; Mały, samodzielny moduł JSON (bez zależności od silvera, żeby backend dało się testować samym `h#`).
+;; Pisanie: obj()/put_*; czytanie: get_raw/get_str/get_int/get_bool/items. Czytnik rozumie zagnieżdżenia i cudzysłowy.
+
+fn q() -> string is return __builtin_char_code_to_str(34) end
+fn bs() -> string is return __builtin_char_code_to_str(92) end
+fn lbrace() -> string is return __builtin_char_code_to_str(123) end
+fn rbrace() -> string is return __builtin_char_code_to_str(125) end
+
+;; ── pisanie ────────────────────────────────────────────────────────────────
+pub fn quote(s: string) -> string is
+    let mut out: string = q()
+    let n: int = s.len()
+    let mut i: int = 0
+    while i < n is
+        let c: string = s[i..i + 1]
+        if c == q() is out = out + bs() + q()
+        elsif c == bs() is out = out + bs() + bs()
+        elsif c == "\n" is out = out + bs() + "n"
+        elsif c == "\r" is out = out + bs() + "r"
+        elsif c == "\t" is out = out + bs() + "t"
+        else is out = out + c end
+        i += 1
+    end
+    return out + q()
+end
+
+pub fn obj() -> string is return lbrace() + rbrace() end
+pub fn arr() -> string is return "[]" end
+
+fn append_member(o: string, k: string, rawv: string) -> string is
+    let n: int = o.len()
+    let body: string = o[0..n - 1]
+    if body.len() <= 1 is return body + quote(k) + ":" + rawv + rbrace() end
+    return body + "," + quote(k) + ":" + rawv + rbrace()
+end
+
+pub fn put_raw(o: string, k: string, rawv: string) -> string is return append_member(o, k, rawv) end
+pub fn put_str(o: string, k: string, v: string) -> string is return append_member(o, k, quote(v)) end
+pub fn put_int(o: string, k: string, v: int) -> string is return append_member(o, k, to_string(v)) end
+pub fn put_bool(o: string, k: string, v: bool) -> string is
+    if v is return append_member(o, k, "true") end
+    return append_member(o, k, "false")
+end
+
+pub fn push_raw(a: string, rawv: string) -> string is
+    let n: int = a.len()
+    let body: string = a[0..n - 1]
+    if body.len() <= 1 is return body + rawv + "]" end
+    return body + "," + rawv + "]"
+end
+
+pub fn push_str(a: string, v: string) -> string is return push_raw(a, quote(v)) end
+
+pub fn str_array(vals: [string]) -> string is
+    let mut a: string = arr()
+    let mut i: int = 0
+    while i < vals.len() is
+        a = push_str(a, vals[i])
+        i += 1
+    end
+    return a
+end
+
+;; ── czytanie ───────────────────────────────────────────────────────────────
+fn is_ws(c: string) -> bool is
+    return c == " " || c == "\n" || c == "\t" || c == "\r"
+end
+
+fn skip_ws(s: string, i0: int) -> int is
+    let mut i: int = i0
+    while i < s.len() && is_ws(s[i..i + 1]) is i += 1 end
+    return i
+end
+
+;; Indeks za końcem napisu zaczynającego się w s[i] == '"'.
+fn string_end(s: string, i0: int) -> int is
+    let n: int = s.len()
+    let mut i: int = i0 + 1
+    while i < n is
+        let c: string = s[i..i + 1]
+        if c == bs() is i += 2
+        elsif c == q() is return i + 1
+        else is i += 1 end
+    end
+    return n
+end
+
+;; Indeks za końcem wartości zaczynającej się w s[i].
+fn value_end(s: string, i0: int) -> int is
+    let n: int = s.len()
+    let i: int = skip_ws(s, i0)
+    if i >= n is return n end
+    let c: string = s[i..i + 1]
+    if c == q() is return string_end(s, i) end
+    if c == lbrace() || c == "[" is
+        let mut depth: int = 0
+        let mut j: int = i
+        while j < n is
+            let d: string = s[j..j + 1]
+            if d == q() is
+                j = string_end(s, j)
+            else is
+                if d == lbrace() || d == "[" is depth += 1 end
+                if d == rbrace() || d == "]" is
+                    depth -= 1
+                    if depth == 0 is return j + 1 end
+                end
+                j += 1
+            end
+        end
+        return n
+    end
+    let mut j: int = i
+    while j < n is
+        let d: string = s[j..j + 1]
+        if d == "," || d == rbrace() || d == "]" || is_ws(d) is return j end
+        j += 1
+    end
+    return n
+end
+
+;; Rozpakowuje literał JSON-owy napisu (z cudzysłowami) do zwykłego tekstu.
+pub fn unquote(rawv: string) -> string is
+    let t: string = rawv.trim()
+    if t.len() < 2 || t[0..1] != q() is return t end
+    let inner: string = t[1..t.len() - 1]
+    if !inner.contains(bs()) is return inner end
+    let n: int = inner.len()
+    let mut out: string = ""
+    let mut i: int = 0
+    while i < n is
+        let c: string = inner[i..i + 1]
+        if c == bs() && i + 1 < n is
+            let e: string = inner[i + 1..i + 2]
+            if e == "n" is
+                out = out + "\n"
+                i += 2
+            elsif e == "t" is
+                out = out + "\t"
+                i += 2
+            elsif e == "r" is
+                out = out + "\r"
+                i += 2
+            elsif e == "u" && i + 5 < n + 0 is
+                let code: int = hex4(inner[i + 2..i + 6])
+                if code > 0 && code < 128 is out = out + __builtin_char_code_to_str(code) else is out = out + "?" end
+                i += 6
+            else is
+                out = out + e
+                i += 2
+            end
+        else is
+            out = out + c
+            i += 1
+        end
+    end
+    return out
+end
+
+fn hexd(c: string) -> int is
+    let d: string = "0123456789abcdef"
+    let l: string = c.to_lower()
+    let mut i: int = 0
+    while i < 16 is
+        if d[i..i + 1] == l is return i end
+        i += 1
+    end
+    return -1
+end
+
+fn hex4(h: string) -> int is
+    let mut v: int = 0
+    let mut i: int = 0
+    while i < 4 is
+        let d: int = hexd(h[i..i + 1])
+        if d < 0 is return -1 end
+        v = v * 16 + d
+        i += 1
+    end
+    return v
+end
+
+;; Surowa wartość (JSON) pola obiektu na najwyższym poziomie; "" gdy brak.
+pub fn get_raw(o: string, key: string) -> string is
+    let n: int = o.len()
+    let mut i: int = skip_ws(o, 0)
+    if i >= n || o[i..i + 1] != lbrace() is return "" end
+    i += 1
+    while i < n is
+        i = skip_ws(o, i)
+        if i >= n || o[i..i + 1] == rbrace() is return "" end
+        if o[i..i + 1] == "," is
+            i += 1
+        else is
+            if o[i..i + 1] != q() is return "" end
+            let ke: int = string_end(o, i)
+            let k: string = unquote(o[i..ke])
+            i = skip_ws(o, ke)
+            if i >= n || o[i..i + 1] != ":" is return "" end
+            i = skip_ws(o, i + 1)
+            let ve: int = value_end(o, i)
+            if k == key is return o[i..ve] end
+            i = ve
+        end
+    end
+    return ""
+end
+
+pub fn get_str(o: string, key: string) -> string is
+    let r: string = get_raw(o, key)
+    if r == "" || r == "null" is return "" end
+    return unquote(r)
+end
+
+pub fn get_int(o: string, key: string) -> int is
+    let r: string = get_raw(o, key)
+    if r == "" is return 0 end
+    return to_int(unquote(r))
+end
+
+pub fn get_bool(o: string, key: string) -> bool is
+    let r: string = get_raw(o, key)
+    return r == "true" || r == "\"true\"" || r == "1"
+end
+
+;; Elementy tablicy JSON jako surowe wartości.
+pub fn items(a: string) -> [string] is
+    let mut out: [string] = []
+    let n: int = a.len()
+    let mut i: int = skip_ws(a, 0)
+    if i >= n || a[i..i + 1] != "[" is return out end
+    i += 1
+    while i < n is
+        i = skip_ws(a, i)
+        if i >= n || a[i..i + 1] == "]" is return out end
+        if a[i..i + 1] == "," is
+            i += 1
+        else is
+            let e: int = value_end(a, i)
+            out.push(a[i..e])
+            i = e
+        end
+    end
+    return out
+end
+
+;; ── płaskie pliki zadań key<TAB>value (czytane przez roota, bez parsera JSON) ──
+pub fn kv_get(text: string, key: string) -> string is
+    let rows: [string] = text.split("\n")
+    let mut i: int = 0
+    while i < rows.len() is
+        let r: string = rows[i]
+        let p: int = r.index_of("\t")
+        if p > 0 is
+            if r[0..p] == key is return r[p + 1..r.len()] end
+        end
+        i += 1
+    end
+    return ""
+end
