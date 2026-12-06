@@ -1,0 +1,218 @@
+use "std -> process" from "process"
+use "std -> fs"      from "fs"
+use "std -> env"     from "env"
+use "std -> time"    from "time"
+
+;; Warstwa systemowa: uruchamianie poleceń, cytowanie, drobne funkcje tekstowe.
+;; Każda wartość pochodząca od użytkownika (ścieżka, urządzenie, etykieta) trafia do powłoki WYŁĄCZNIE przez sq().
+
+pub fn istr(n: int) -> string is return to_string(n) end
+
+;; 'tekst' dla powłoki POSIX (apostrof w środku → '\'' ).
+pub fn sq(s: string) -> string is
+    let mut out: string = "'"
+    let mut i: int = 0
+    let n: int = s.len()
+    while i < n is
+        let c: string = s[i..i + 1]
+        if c == "'" is out = out + "'\\''" else is out = out + c end
+        i += 1
+    end
+    return out + "'"
+end
+
+;; stdout polecenia (sh -c); stderr zostaje wyrzucony.
+pub fn run(cmd: string) -> string is
+    return process::run("(" + cmd + ") 2>/dev/null")
+end
+
+;; stdout + stderr (do komunikatów o błędach).
+pub fn run_err(cmd: string) -> string is
+    return process::run("(" + cmd + ") 2>&1")
+end
+
+;; true, gdy polecenie kończy się kodem 0.
+pub fn ok(cmd: string) -> bool is
+    let r: string = process::run("(" + cmd + ") >/dev/null 2>&1 && echo 1 || echo 0")
+    return r.trim() == "1"
+end
+
+;; kod wyjścia polecenia
+pub fn code(cmd: string) -> int is
+    let r: string = process::run("(" + cmd + ") >/dev/null 2>&1; echo $?")
+    return to_int(r.trim())
+end
+
+pub fn have(tool: string) -> bool is
+    return process::which(tool) != ""
+end
+
+pub fn getenv(key: string, dflt: string) -> string is
+    return env::get_or(key, dflt)
+end
+
+pub fn is_root() -> bool is
+    return run("id -u").trim() == "0"
+end
+
+pub fn home() -> string is
+    return env::get_or("HOME", "/tmp")
+end
+
+pub fn mkdir_p(path: string) is
+    process::run("mkdir -p " + sq(path))
+end
+
+pub fn sleep_ms(ms: int) is
+    time::sleep_ms(ms)
+end
+
+pub fn now_ms() -> int is
+    return time::now_ms()
+end
+
+pub fn now_s() -> int is
+    return time::now_unix()
+end
+
+;; Atomowy zapis (tmp + rename), żeby czytający proces nie zobaczył połowy pliku.
+pub fn write_atomic(path: string, content: string) is
+    let tmp: string = path + ".tmp"
+    fs::write(tmp, content)
+    fs::rename(tmp, path)
+end
+
+pub fn read_or(path: string, dflt: string) -> string is
+    if fs::exists(path) is return fs::read(path) end
+    return dflt
+end
+
+pub fn lines(s: string) -> [string] is
+    let mut out: [string] = []
+    let raw: [string] = s.split("\n")
+    let mut i: int = 0
+    while i < raw.len() is
+        let l: string = raw[i].trim()
+        if l != "" is out.push(l) end
+        i += 1
+    end
+    return out
+end
+
+pub fn join(parts: [string], sep: string) -> string is
+    let mut out: string = ""
+    let mut i: int = 0
+    while i < parts.len() is
+        if i > 0 is out = out + sep end
+        out = out + parts[i]
+        i += 1
+    end
+    return out
+end
+
+pub fn lower(s: string) -> string is return s.to_lower() end
+
+pub fn basename(p: string) -> string is
+    let parts: [string] = p.split("/")
+    return parts[parts.len() - 1]
+end
+
+pub fn dirname(p: string) -> string is
+    let n: int = p.len()
+    let mut i: int = n - 1
+    while i >= 0 is
+        if p[i..i + 1] == "/" is
+            if i == 0 is return "/" end
+            return p[0..i]
+        end
+        i -= 1
+    end
+    return "."
+end
+
+pub fn path_join(a: string, b: string) -> string is
+    if a == "" is return b end
+    if a.ends_with("/") is return a + b end
+    return a + "/" + b
+end
+
+;; Rozmiar czytelny dla człowieka (1024).
+pub fn human(nbytes: int) -> string is
+    if nbytes < 1024 is return istr(nbytes) + " B" end
+    let units: [string] = ["KiB", "MiB", "GiB", "TiB"]
+    let mut v: f64 = to_float(nbytes)
+    let mut u: int = -1
+    while v >= 1024.0 && u < 3 is
+        v = v / 1024.0
+        u += 1
+    end
+    let tenth: int = to_int(v * 10.0)
+    return istr(tenth / 10) + "." + istr(tenth % 10) + " " + units[u]
+end
+
+;; Rozpoznaje „\x20” z `lsblk -r` (spacje i inne znaki w wartościach).
+pub fn unescape_x(s: string) -> string is
+    if !s.contains("\\x") is return s end
+    let mut out: string = ""
+    let n: int = s.len()
+    let mut i: int = 0
+    while i < n is
+        let c: string = s[i..i + 1]
+        if c == "\\" && i + 3 < n + 0 && s[i + 1..i + 2] == "x" is
+            let hex: string = s[i + 2..i + 4]
+            let v: int = hex_val(hex)
+            if v >= 0 is
+                out = out + __builtin_char_code_to_str(v)
+                i += 4
+            else is
+                out = out + c
+                i += 1
+            end
+        else is
+            out = out + c
+            i += 1
+        end
+    end
+    return out
+end
+
+fn hex_digit(c: string) -> int is
+    let d: string = "0123456789abcdef"
+    let l: string = c.to_lower()
+    let mut i: int = 0
+    while i < 16 is
+        if d[i..i + 1] == l is return i end
+        i += 1
+    end
+    return -1
+end
+
+pub fn hex_val(h: string) -> int is
+    if h.len() != 2 is return -1 end
+    let a: int = hex_digit(h[0..1])
+    let b: int = hex_digit(h[1..2])
+    if a < 0 || b < 0 is return -1 end
+    return a * 16 + b
+end
+
+;; Ścieżka do własnej binarki (do pkexec/worker). UWAGA: `readlink /proc/self/exe` w podpowłoce zwróciłoby readlink,
+;; dlatego idziemy od argv[0] (ścieżka albo nazwa z PATH) i dopiero ją normalizujemy.
+pub fn self_path() -> string is
+    let a: [string] = env::args()
+    let a0: string = a[0]
+    if a0.contains("/") is
+        let p: string = run("readlink -f " + sq(a0)).trim()
+        if p != "" is return p end
+        return a0
+    end
+    let w: string = process::which(a0)
+    if w != "" is return run("readlink -f " + sq(w)).trim() end
+    return a0
+end
+
+;; Prosty, bezpieczny walidator: urządzenie blokowe /dev/xxx bez dziwnych znaków.
+pub fn safe_dev(p: string) -> bool is
+    if !p.starts_with("/dev/") is return false end
+    if p.contains("..") || p.contains(" ") || p.contains("'") || p.contains(";") || p.contains("$") || p.contains("`") || p.contains("\\") is return false end
+    return p.len() > 5 && p.len() < 64
+end
