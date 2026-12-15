@@ -1,1 +1,18 @@
+[package]
+-> name => legendaryos-media-writer
+-> version => 0.1.0
+-> description => LegendaryOS Media Writer - nagrywanie USB i instalacja przez kabel USB
+-> license => GPL-3.0
+-> lang => h#
 
+[edition]
+-> edition => 2026
+
+[layout]
+-> src => src
+
+[build]
+-> platform => linux-x86_64-gnu
+
+[dependencies]
+-> gui => newest
