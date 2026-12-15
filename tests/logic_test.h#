@@ -1,0 +1,97 @@
+use "std -> test" from "test"
+mod logic
+
+#[test]
+fn test_lsblk_parse() is
+    let raw: string = "NAME=\"sda\" SIZE=\"476.9G\" RM=\"0\" TYPE=\"disk\" MODEL=\"Samsung SSD\" TRAN=\"sata\" HOTPLUG=\"0\"\nNAME=\"sdb\" SIZE=\"14.9G\" RM=\"1\" TYPE=\"disk\" MODEL=\"Ultra Fit\" TRAN=\"usb\" HOTPLUG=\"1\"\nNAME=\"sr0\" SIZE=\"1G\" RM=\"1\" TYPE=\"rom\" MODEL=\"DVD\" TRAN=\"sata\" HOTPLUG=\"1\"\n"
+    let ds: [logic::Disk] = logic::parse_disks(raw)
+    test::assert_eq(ds.len(), 2)
+    test::assert_true(ds[1].path == "/dev/sdb")
+    test::assert_true(ds[1].model == "Ultra Fit")
+    test::assert_true(ds[1].removable)
+    test::assert_false(logic::is_candidate(ds[0], "sda", false))
+    test::assert_true(logic::is_candidate(ds[1], "sda", false))
+    test::assert_false(logic::is_candidate(ds[1], "sda", true))
+    test::assert_false(logic::is_candidate(ds[1], "sdb", false))
+end
+
+#[test]
+fn test_system_mounts() is
+    test::assert_true(logic::has_system_mount("\n/boot/efi\n"))
+    test::assert_true(logic::has_system_mount("/"))
+    test::assert_false(logic::has_system_mount("/run/media/u/USB\n\n"))
+end
+
+#[test]
+fn test_labels_and_dev() is
+    let l: string = "/dev/sdb  14.9G  Ultra Fit  [usb]"
+    test::assert_true(logic::dev_from_label(l) == "/dev/sdb")
+    test::assert_true(logic::dev_ok("/dev/sdb"))
+    test::assert_true(logic::dev_ok("/dev/nvme0n1"))
+    test::assert_false(logic::dev_ok("/dev/sdb; rm -rf /"))
+    test::assert_false(logic::dev_ok("sdb"))
+    test::assert_false(logic::dev_ok("/dev/"))
+end
+
+#[test]
+fn test_paths() is
+    test::assert_true(logic::safe_path("/home/u/Pobrane/legendaryos.iso"))
+    test::assert_false(logic::safe_path(""))
+    test::assert_false(logic::safe_path("-rf"))
+    test::assert_false(logic::safe_path("a\nb"))
+    test::assert_true(logic::is_image_name("X.ISO"))
+    test::assert_false(logic::is_image_name("x.txt"))
+end
+
+#[test]
+fn test_numbers() is
+    test::assert_true(logic::fmt_bytes(512) == "512 B")
+    test::assert_true(logic::fmt_bytes(1610612736) == "1.5 GiB")
+    test::assert_eq(logic::percent(50, 200), 25)
+    test::assert_eq(logic::percent(300, 200), 100)
+    test::assert_eq(logic::percent(0, 0), 0)
+    let dd: string = "1048576 bytes (1.0 MB, 1.0 MiB) copied, 1 s\r2097152 bytes (2.1 MB, 2.0 MiB) copied, 2 s\r"
+    test::assert_eq(logic::parse_dd_progress(dd), 2097152)
+    test::assert_eq(logic::parse_dd_progress(""), 0)
+    let h: string = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    test::assert_true(logic::is_hex64(h))
+    test::assert_false(logic::is_hex64("xyz"))
+    test::assert_true(logic::first_token(h + "  file.iso") == h)
+end
+
+#[test]
+fn test_phone_parse() is
+    let fb: [logic::Phone] = logic::parse_devices("ABC123\tfastboot\n", "fastboot")
+    test::assert_eq(fb.len(), 1)
+    test::assert_true(fb[0].serial == "ABC123")
+    let adb: [logic::Phone] = logic::parse_devices("List of devices attached\nXYZ\tunauthorized\n\n", "adb")
+    test::assert_eq(adb.len(), 1)
+    test::assert_true(adb[0].mode == "adb:unauthorized")
+    test::assert_true(logic::getvar_value("unlocked: yes\nFinished.", "unlocked") == "yes")
+    test::assert_true(logic::getvar_value("nic", "unlocked") == "")
+end
+
+#[test]
+fn test_usb_plan() is
+    let root: [logic::Step] = logic::usb_steps("/tmp/a.iso", "/dev/sdb", "/tmp/p", true, true)
+    test::assert_eq(root.len(), 4)
+    test::assert_true(root[1].cmd == "sh")
+    test::assert_true(root[1].writes)
+    test::assert_true(root[1].args[4] == "/dev/sdb")
+    let user: [logic::Step] = logic::usb_steps("/tmp/a.iso", "/dev/sdb", "/tmp/p", false, false)
+    test::assert_eq(user.len(), 3)
+    test::assert_true(user[1].cmd == "pkexec")
+    test::assert_true(user[1].args[0] == "sh")
+end
+
+#[test]
+fn test_phone_plan() is
+    let p: [logic::Step] = logic::phone_steps("system.img", "vbmeta.img", true, "")
+    test::assert_eq(p.len(), 6)
+    test::assert_true(p[0].args[0] == "--disable-verity")
+    test::assert_true(p[4].writes)
+    let q: [logic::Step] = logic::phone_steps("system.img", "vbmeta.img", false, "SER")
+    test::assert_eq(q.len(), 5)
+    test::assert_true(q[0].args[0] == "-s")
+    test::assert_true(q[0].args[1] == "SER")
+end
