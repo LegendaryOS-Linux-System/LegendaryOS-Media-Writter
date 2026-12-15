@@ -1,0 +1,266 @@
+use "std -> strings" from "str"
+use "std -> conv"    from "conv"
+
+;; ---------------------------------------------------------------- dyski
+
+pub struct Disk is
+    pub name: string
+    pub path: string
+    pub size: string
+    pub model: string
+    pub tran: string
+    pub removable: bool
+    pub hotplug: bool
+end
+
+;; Wartosc pola z linii `lsblk -P`:  NAME="sdb" SIZE="14.9G" ...
+pub fn lsblk_field(line: string, key: string) -> string is
+    let l: string = " " + line
+    let pat: string = " " + key + "=\""
+    let i: int = str::index_of(l, pat)
+    if i < 0 is return "" end
+    let rest: string = l[i + pat.len()..l.len()]
+    let j: int = str::index_of(rest, "\"")
+    if j < 0 is return "" end
+    return rest[0..j]
+end
+
+pub fn parse_disks(raw: string) -> [Disk] is
+    let mut out: [Disk] = []
+    for line in str::split(raw, "\n") is
+        if str::is_blank(line) is continue end
+        if lsblk_field(line, "TYPE") != "disk" is continue end
+        let name: string = lsblk_field(line, "NAME")
+        if name == "" is continue end
+        out.push(Disk {
+            name: name,
+            path: "/dev/" + name,
+            size: lsblk_field(line, "SIZE"),
+            model: str::trim(lsblk_field(line, "MODEL")),
+            tran: lsblk_field(line, "TRAN"),
+            removable: lsblk_field(line, "RM") == "1",
+            hotplug: lsblk_field(line, "HOTPLUG") == "1"
+        })
+    end
+    return out
+end
+
+;; Czy punkty montowania (jeden na linie) wskazuja na dysk systemowy.
+pub fn has_system_mount(mounts: string) -> bool is
+    for m in str::split(mounts, "\n") is
+        let t: string = str::trim(m)
+        if t == "/" || t == "[SWAP]" is return true end
+        if t.starts_with("/boot") || t.starts_with("/home") || t.starts_with("/usr") || t.starts_with("/var") || t.starts_with("/etc") is return true end
+    end
+    return false
+end
+
+;; Pendrive: dysk wymienny / hotplug / USB, ktory nie jest dyskiem systemu.
+pub fn is_candidate(d: Disk, system_disk: string, system_mounted: bool) -> bool is
+    if system_mounted is return false end
+    if d.name == system_disk is return false end
+    return d.removable || d.hotplug || d.tran == "usb"
+end
+
+pub fn disk_label(d: Disk) -> string is
+    let mut m: string = d.model
+    if m == "" is m = "nieznany model" end
+    let mut t: string = ""
+    if d.tran != "" is t = "  [" + d.tran + "]" end
+    return d.path + "  " + d.size + "  " + m + t
+end
+
+;; "/dev/sdb  14.9G ..." -> "/dev/sdb"
+pub fn dev_from_label(label: string) -> string is
+    let i: int = str::index_of(label, " ")
+    if i < 0 is return label end
+    return label[0..i]
+end
+
+pub fn dev_ok(dev: string) -> bool is
+    if !dev.starts_with("/dev/") is return false end
+    if dev.len() < 6 || dev.len() > 40 is return false end
+    let mut i: int = 5
+    while i < dev.len() is
+        let c: int = byte_at(dev, i)
+        let good: bool = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95
+        if !good is return false end
+        i += 1
+    end
+    return true
+end
+
+;; ---------------------------------------------------------------- sciezki i liczby
+
+;; Sciezka trafia do execve (bez shella), wiec wystarczy odrzucic puste, nowe linie i znaki sterujace.
+pub fn safe_path(p: string) -> bool is
+    if p.len() == 0 || p.len() > 4096 is return false end
+    if p.starts_with("-") is return false end
+    let mut i: int = 0
+    while i < p.len() is
+        let c: int = byte_at(p, i)
+        if c < 32 || c == 127 is return false end
+        i += 1
+    end
+    return true
+end
+
+pub fn is_image_name(p: string) -> bool is
+    let l: string = str::to_lower(p)
+    return l.ends_with(".iso") || l.ends_with(".img") || l.ends_with(".raw")
+end
+
+pub fn is_hex64(s: string) -> bool is
+    if s.len() != 64 is return false end
+    let mut i: int = 0
+    while i < 64 is
+        let c: int = byte_at(s, i)
+        let good: bool = (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+        if !good is return false end
+        i += 1
+    end
+    return true
+end
+
+;; "<suma>  plik" (wyjscie sha256sum) -> sama suma, male litery
+pub fn first_token(s: string) -> string is
+    let p: [string] = str::split_whitespace(s)
+    if p.len() == 0 is return "" end
+    return str::to_lower(p[0])
+end
+
+pub fn fmt_bytes(n: int) -> string is
+    if n < 1024 is return to_string(n) + " B" end
+    if n < 1048576 is return to_string(n / 1024) + " KiB" end
+    if n < 1073741824 is
+        let t: int = (n * 10) / 1048576
+        return to_string(t / 10) + "." + to_string(t % 10) + " MiB"
+    end
+    let g: int = (n * 10) / 1073741824
+    return to_string(g / 10) + "." + to_string(g % 10) + " GiB"
+end
+
+;; Procent 0..100.
+pub fn percent(done: int, total: int) -> int is
+    if total <= 0 || done <= 0 is return 0 end
+    if done >= total is return 100 end
+    return (done * 100) / total
+end
+
+;; Ostatnia liczba bajtow z wyjscia `dd status=progress` ("123456 bytes (...) copied", separator \r).
+pub fn parse_dd_progress(text: string) -> int is
+    let flat: string = str::replace_all(text, "\r", "\n")
+    let lines: [string] = str::split(flat, "\n")
+    let mut best: int = 0
+    for l in lines is
+        let p: [string] = str::split_whitespace(l)
+        if p.len() >= 2 && p[1] == "bytes" && str::is_numeric(p[0]) is
+            best = conv::str_to_int(p[0])
+        end
+    end
+    return best
+end
+
+;; ---------------------------------------------------------------- urzadzenia mobilne
+
+pub struct Phone is
+    pub serial: string
+    pub mode: string
+end
+
+;; `fastboot devices`: "SERIAL<TAB>fastboot"; `adb devices`: "SERIAL<TAB>device|unauthorized|offline"
+pub fn parse_devices(raw: string, mode: string) -> [Phone] is
+    let mut out: [Phone] = []
+    for line in str::split(raw, "\n") is
+        let p: [string] = str::split_whitespace(line)
+        if p.len() < 2 is continue end
+        if p[0] == "List" || p[0].starts_with("*") is continue end
+        if mode == "adb" is
+            out.push(Phone { serial: p[0], mode: "adb:" + p[1] })
+        else is
+            out.push(Phone { serial: p[0], mode: "fastboot" })
+        end
+    end
+    return out
+end
+
+;; Wartosc z `fastboot getvar x` (wynik idzie na stderr): "unlocked: yes" -> "yes"
+pub fn getvar_value(raw: string, key: string) -> string is
+    for line in str::split(str::replace_all(raw, "\r", "\n"), "\n") is
+        let t: string = str::trim(line)
+        if t.starts_with(key + ":") is
+            return str::trim(t[key.len() + 1..t.len()])
+        end
+    end
+    return ""
+end
+
+;; ---------------------------------------------------------------- plany krokow
+
+pub struct Step is
+    pub title: string
+    pub cmd: string
+    pub args: [string]
+    pub writes: bool
+end
+
+;; Gdy program nie dziala jako root, operacje na urzadzeniach blokowych ida przez pkexec.
+pub fn with_root(cmd: string, args: [string], as_root: bool) -> Step is
+    if as_root is return Step { title: "", cmd: cmd, args: args, writes: false } end
+    let mut a: [string] = [cmd]
+    for x in args is a.push(x) end
+    return Step { title: "", cmd: "pkexec", args: a, writes: false }
+end
+
+fn titled(s: Step, title: string, writes: bool) -> Step is
+    return Step { title: title, cmd: s.cmd, args: s.args, writes: writes }
+end
+
+;; Plan zapisu ISO na pendrive. `prog` - plik, do ktorego dd pisze postep.
+pub fn usb_steps(iso: string, dev: string, prog: string, as_root: bool, verify: bool) -> [Step] is
+    let mut out: [Step] = []
+    let umount: string = "for p in \"$1\"*; do umount \"$p\" 2>/dev/null; done; exit 0"
+    out.push(titled(with_root("sh", ["-c", umount, "sh", dev], as_root), "Odmontowywanie partycji", false))
+    let ddcmd: string = "dd if=\"$1\" of=\"$2\" bs=4M conv=fsync oflag=direct status=progress 2>\"$3\""
+    out.push(titled(with_root("sh", ["-c", ddcmd, "sh", iso, dev, prog], as_root), "Zapisywanie obrazu", true))
+    out.push(titled(with_root("sync", [], as_root), "Synchronizacja", false))
+    if verify is
+        let vcmd: string = "n=$(stat -c%s \"$1\"); cmp -n \"$n\" \"$1\" \"$2\""
+        out.push(titled(with_root("sh", ["-c", vcmd, "sh", iso, dev], as_root), "Weryfikacja zapisu", false))
+    end
+    return out
+end
+
+fn step(title: string, cmd: string, args: [string]) -> Step is
+    return Step { title: title, cmd: cmd, args: args, writes: false }
+end
+
+;; Kopia listy + dodatkowe argumenty (przypisanie `let x = lista` przenosi liste, wiec kopiujemy jawnie).
+fn cat(base: [string], extra: [string]) -> [string] is
+    let mut out: [string] = []
+    for b in base is out.push(b) end
+    for e in extra is out.push(e) end
+    return out
+end
+
+;; Plan instalacji GSI (Project Treble) przez fastboot.
+pub fn phone_steps(img: string, vbmeta: string, wipe: bool, serial: string) -> [Step] is
+    let mut base: [string] = []
+    if serial != "" is
+        base.push("-s")
+        base.push(serial)
+    end
+    let mut out: [Step] = []
+    out.push(step("Flashowanie vbmeta (bez weryfikacji)", "fastboot", cat(base, ["--disable-verity", "--disable-verification", "flash", "vbmeta", vbmeta])))
+    out.push(step("Restart do fastbootd", "fastboot", cat(base, ["reboot", "fastboot"])))
+    let wait: string = "for i in $(seq 1 30); do fastboot \"$@\" getvar is-userspace 2>&1 | grep -q 'yes' && exit 0; sleep 2; done; exit 1"
+    out.push(step("Oczekiwanie na fastbootd", "sh", cat(["-c", wait, "sh"], base)))
+    if wipe is
+        out.push(step("Czyszczenie danych (userdata)", "fastboot", cat(base, ["-w"])))
+    end
+    let mut s4: Step = step("Flashowanie system.img", "fastboot", cat(base, ["flash", "system", img]))
+    s4.writes = true
+    out.push(s4)
+    out.push(step("Restart telefonu", "fastboot", cat(base, ["reboot"])))
+    return out
+end
