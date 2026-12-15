@@ -1,1 +1,581 @@
+use "bit -> gui"
+use "std -> process" from "process"
+use "std -> strings" from "str"
+use "std -> fs"      from "fs"
+use "std -> env"     from "env"
+use "std -> os"      from "os"
+use "std -> conv"    from "conv"
+use "std -> time"    from "time"
 
+mod logic
+
+pub struct St is
+    pub tab: int
+    pub busy: bool
+    pub cancelled: bool
+    pub as_root: bool
+    pub status: string
+    pub log: string
+    pub percent: int
+    pub phase: string
+    pub plan: [logic::Step]
+    pub cur: int
+    pub prog_file: string
+    pub total: int
+    pub expect_sha: string
+    ;; USB
+    pub iso: string
+    pub iso_ok: bool
+    pub iso_info: string
+    pub found: [string]
+    pub disks: [logic::Disk]
+    pub dev_label: string
+    pub verify: bool
+    pub ack: bool
+    pub system_disk: string
+    ;; telefon
+    pub phones: [logic::Phone]
+    pub phone_label: string
+    pub unlocked: string
+    pub img: string
+    pub vbmeta: string
+    pub wipe: bool
+    pub ack_phone: bool
+end
+
+fn new_state() -> St is
+    return St {
+        tab: 0, busy: false, cancelled: false, as_root: os::is_root(),
+        status: "Gotowy.", log: "", percent: 0, phase: "", plan: [], cur: 0,
+        prog_file: env::temp_dir() + "/lmw-progress-" + to_string(os::pid()), total: 0, expect_sha: "",
+        iso: "", iso_ok: false, iso_info: "", found: [], disks: [], dev_label: "",
+        verify: true, ack: false, system_disk: "",
+        phones: [], phone_label: "", unlocked: "", img: "", vbmeta: "", wipe: true, ack_phone: false
+    }
+end
+
+;; ------------------------------------------------------------ pomocnicze
+
+fn ls(xs: [string]) -> List_Str is
+    let l: List_Str = List_Str_new()
+    for x in xs is List_Str_push(l, x) end
+    return l
+end
+
+fn kids(xs: [Element]) -> List_Element is
+    let l: List_Element = List_Element_new()
+    for x in xs is List_Element_push(l, x) end
+    return l
+end
+
+fn logln(st: St, s: string) is
+    st.log = st.log + s + "\n"
+    if st.log.len() > 12000 is
+        st.log = st.log[st.log.len() - 10000..st.log.len()]
+    end
+end
+
+fn note(w: string) -> Element is
+    return Element_class(text(w), "caption")
+end
+
+fn label_of(w: string) -> Element is
+    return Element_class(text(w), "subheading")
+end
+
+fn sec(items: [Element]) -> Element is
+    return Element_class(Element_padding(Element_spacing(column(kids(items)), 8.0), 14.0), "card")
+end
+
+;; ------------------------------------------------------------ dyski i obrazy
+
+fn refresh_disks(st: St) is
+    let raw: string = process::run_args("lsblk", ["-dn", "-P", "-o", "NAME,SIZE,RM,TYPE,MODEL,TRAN,HOTPLUG"])
+    let src: string = str::trim(process::run_args("findmnt", ["-n", "-o", "SOURCE", "/"]))
+    let mut sysd: string = ""
+    if src != "" is
+        let pk: [string] = str::split(str::trim(process::run_args("lsblk", ["-no", "PKNAME", src])), "\n")
+        if pk.len() > 0 is sysd = str::trim(pk[0]) end
+    end
+    st.system_disk = sysd
+    let mut out: [logic::Disk] = []
+    for d in logic::parse_disks(raw) is
+        let mounts: string = process::run_args("lsblk", ["-nr", "-o", "MOUNTPOINT", d.path])
+        if logic::is_candidate(d, sysd, logic::has_system_mount(mounts)) is out.push(d) end
+    end
+    st.disks = out
+    let mut still: bool = false
+    for d in st.disks is
+        if logic::disk_label(d) == st.dev_label is still = true end
+    end
+    if !still is st.dev_label = "" end
+    if st.disks.len() == 1 && st.dev_label == "" is st.dev_label = logic::disk_label(st.disks[0]) end
+end
+
+fn set_iso(st: St, p: string) is
+    st.iso = p
+    st.iso_ok = false
+    st.iso_info = ""
+    if logic::safe_path(p) && logic::is_image_name(p) && fs::is_file(p) is
+        st.iso_ok = true
+        st.iso_info = "Rozmiar obrazu: " + logic::fmt_bytes(fs::size(p))
+    elsif p != "" is
+        st.iso_info = "Wskaż istniejący plik .iso / .img"
+    end
+end
+
+fn usb_ready(st: St) -> bool is
+    if st.busy || !st.iso_ok || !st.ack is return false end
+    if !logic::dev_ok(logic::dev_from_label(st.dev_label)) is return false end
+    if st.expect_sha != "" && !logic::is_hex64(st.expect_sha) is return false end
+    return true
+end
+
+fn phone_serial(st: St) -> string is
+    if st.phone_label == "" is return "" end
+    return logic::dev_from_label(st.phone_label)
+end
+
+fn phone_mode(st: St) -> string is
+    let s: string = phone_serial(st)
+    for p in st.phones is
+        if p.serial == s is return p.mode end
+    end
+    return ""
+end
+
+fn phone_ready(st: St) -> bool is
+    if st.busy || !st.ack_phone is return false end
+    if phone_mode(st) != "fastboot" is return false end
+    if st.unlocked == "no" is return false end
+    if !logic::safe_path(st.img) || !fs::is_file(st.img) is return false end
+    if !logic::safe_path(st.vbmeta) || !fs::is_file(st.vbmeta) is return false end
+    return true
+end
+
+;; ------------------------------------------------------------ silnik planu
+
+fn finish(st: St, ok: bool, msg: string) is
+    st.busy = false
+    st.status = msg
+    if ok is st.percent = 100 end
+    logln(st, "== " + msg)
+end
+
+fn run_step(app: App, st: St) is
+    let s: logic::Step = st.plan[st.cur]
+    st.status = "(" + to_string(st.cur + 1) + "/" + to_string(st.plan.len()) + ") " + s.title
+    logln(st, "-> " + s.title + ":  " + s.cmd + " " + str::join(s.args, " "))
+    if st.phase == "phone" is st.percent = (st.cur * 100) / st.plan.len() end
+    App_task_run(app, "step", s.cmd, ls(s.args))
+    if s.writes && st.phase == "usb" is App_task_after(app, "tick", 600) end
+end
+
+fn start_plan(app: App, st: St, plan: [logic::Step], phase: string) is
+    st.plan = plan
+    st.cur = 0
+    st.busy = true
+    st.cancelled = false
+    st.phase = phase
+    st.percent = 0
+    fs::write(st.prog_file, "")
+    run_step(app, st)
+end
+
+fn start_usb(app: App, st: St) is
+    refresh_disks(st)
+    let dev: string = logic::dev_from_label(st.dev_label)
+    let mut present: bool = false
+    for d in st.disks is
+        if d.path == dev is present = true end
+    end
+    if !present is
+        st.status = "Nośnik zniknął lub jest dyskiem systemowym. Odśwież listę."
+        logln(st, "!! odmowa zapisu: " + dev + " nie jest dozwolonym nośnikiem wymiennym")
+        return
+    end
+    st.total = fs::size(st.iso)
+    st.expect_sha = str::to_lower(str::trim(st.expect_sha))
+    let mut plan: [logic::Step] = []
+    if st.expect_sha != "" is
+        plan.push(logic::Step { title: "Sprawdzanie SHA-256 obrazu", cmd: "sha256sum", args: [st.iso], writes: false })
+    end
+    for s in logic::usb_steps(st.iso, dev, st.prog_file, st.as_root, st.verify) is plan.push(s) end
+    logln(st, "== Zapis " + st.iso + " -> " + dev)
+    start_plan(app, st, plan, "usb")
+end
+
+fn start_phone(app: App, st: St) is
+    logln(st, "== Instalacja przez fastboot: " + phone_serial(st))
+    start_plan(app, st, logic::phone_steps(st.img, st.vbmeta, st.wipe, phone_serial(st)), "phone")
+end
+
+fn on_step(app: App, st: St, m: Message) is
+    let s: logic::Step = st.plan[st.cur]
+    let out: string = Message_get_text(m)
+    let err: string = Message_get_text2(m)
+    if !str::is_blank(out) is logln(st, str::trim(out)) end
+    if !str::is_blank(err) is logln(st, str::trim(err)) end
+    if st.cancelled is
+        finish(st, false, "Anulowano.")
+        return
+    end
+    if !Message_get_flag(m) is
+        finish(st, false, "Błąd w kroku: " + s.title + " (kod " + to_string(Message_get_idx(m)) + "). Szczegóły w zakładce Dziennik.")
+        return
+    end
+    if s.cmd == "sha256sum" is
+        if logic::first_token(out) != st.expect_sha is
+            finish(st, false, "Suma SHA-256 obrazu NIE zgadza się z podaną. Nic nie zapisano.")
+            return
+        end
+        logln(st, "SHA-256 zgodna.")
+    end
+    st.cur += 1
+    if st.cur >= st.plan.len() is
+        if st.phase == "usb" is
+            finish(st, true, "Gotowe. Możesz bezpiecznie wyjąć nośnik.")
+        else is
+            finish(st, true, "Gotowe. Telefon uruchamia się ponownie.")
+        end
+    else is
+        run_step(app, st)
+    end
+end
+
+fn on_tick(app: App, st: St) is
+    if !st.busy || st.cur >= st.plan.len() is return end
+    if !st.plan[st.cur].writes || st.phase != "usb" is return end
+    if fs::exists(st.prog_file) is
+        let done: int = logic::parse_dd_progress(fs::read(st.prog_file))
+        st.percent = logic::percent(done, st.total)
+        st.status = "Zapisywanie: " + logic::fmt_bytes(done) + " / " + logic::fmt_bytes(st.total)
+    end
+    App_task_after(app, "tick", 600)
+end
+
+fn cancel(app: App, st: St) is
+    if !st.busy is return end
+    st.cancelled = true
+    st.status = "Anulowanie…"
+    if st.phase == "usb" is
+        let k: logic::Step = logic::with_root("pkill", ["-x", "dd"], st.as_root)
+        App_task_run(app, "kill", k.cmd, ls(k.args))
+    end
+end
+
+;; ------------------------------------------------------------ telefon
+
+fn detect(app: App, st: St) is
+    st.phones = []
+    logln(st, "== Wykrywanie urządzeń (fastboot, adb)")
+    App_task_run(app, "fb_list", "fastboot", ls(["devices"]))
+    App_task_run(app, "adb_list", "adb", ls(["devices"]))
+end
+
+fn on_detect(st: St, m: Message, mode: string, tool: string) is
+    if !Message_get_flag(m) is
+        logln(st, tool + ": niedostępne (" + str::trim(Message_get_text2(m)) + "). Zainstaluj android-tools / platform-tools.")
+        return
+    end
+    for p in logic::parse_devices(Message_get_text(m), mode) is st.phones.push(p) end
+    if st.phones.len() > 0 && st.phone_label == "" is
+        st.phone_label = st.phones[0].serial + "  (" + st.phones[0].mode + ")"
+    end
+end
+
+fn phone_labels(st: St) -> [string] is
+    let mut out: [string] = []
+    for p in st.phones is out.push(p.serial + "  (" + p.mode + ")") end
+    return out
+end
+
+;; ------------------------------------------------------------ widok
+
+fn view_usb(st: St) -> Element is
+    let mut labels: [string] = []
+    for d in st.disks is labels.push(logic::disk_label(d)) end
+    let mut parts: [Element] = []
+    parts.push(sec([
+        label_of("1. Obraz systemu"),
+        Element_on_input(Element_width(text_input("/ścieżka/do/legendaryos.iso", st.iso), fill()), "iso"),
+        Element_on_select(pick_list(ls(st.found), ""), "iso_pick"),
+        note(st.iso_info)
+    ]))
+    parts.push(sec([
+        label_of("2. Nośnik USB"),
+        row(kids([Element_width(Element_on_select(pick_list(ls(labels), st.dev_label), "dev"), fill()), Element_on_press(button("Odśwież"), "refresh")])),
+        note("Dysk z systemem i dyski z zamontowanym /, /boot, /home nie są pokazywane.")
+    ]))
+    parts.push(sec([
+        label_of("3. Opcje"),
+        Element_on_toggle(checkbox("Zweryfikuj zapis po nagraniu (wolniejsze)", st.verify), "verify"),
+        Element_on_input(Element_width(text_input("SHA-256 obrazu (opcjonalnie)", st.expect_sha), fill()), "sha"),
+        Element_on_toggle(checkbox("Rozumiem, że wszystkie dane na wybranym nośniku zostaną usunięte", st.ack), "ack")
+    ]))
+    parts.push(row(kids([
+        Element_disabled(Element_class(Element_on_press(button("Nagraj na USB"), "start_usb"), "primary"), !usb_ready(st)),
+        Element_disabled(Element_class(Element_on_press(button("Anuluj"), "cancel"), "danger"), !st.busy)
+    ])))
+    return column(kids(parts))
+end
+
+fn view_phone(st: St) -> Element is
+    let mut parts: [Element] = []
+    parts.push(sec([
+        label_of("Telefon przez kabel USB (wersja wstępna)"),
+        note("Obecnie: instalacja obrazu GSI (Project Treble) przez fastboot. Wymaga odblokowanego bootloadera; dane zostaną usunięte."),
+        row(kids([
+            Element_on_press(button("Wykryj urządzenia"), "detect"),
+            Element_disabled(Element_on_press(button("adb → bootloader"), "adb_bl"), !phone_mode(st).starts_with("adb:device") || st.busy)
+        ])),
+        Element_on_select(pick_list(ls(phone_labels(st)), st.phone_label), "phone"),
+        note(phone_status(st))
+    ]))
+    parts.push(sec([
+        label_of("Obrazy"),
+        Element_on_input(Element_width(text_input("system.img (GSI LegendaryOS)", st.img), fill()), "img"),
+        Element_on_input(Element_width(text_input("vbmeta.img", st.vbmeta), fill()), "vbmeta"),
+        Element_on_toggle(checkbox("Wyczyść dane (fastboot -w) - zalecane przy pierwszej instalacji", st.wipe), "wipe"),
+        Element_on_toggle(checkbox("Rozumiem, że to może uniemożliwić start telefonu i usunie dane", st.ack_phone), "ack_phone")
+    ]))
+    parts.push(row(kids([
+        Element_disabled(Element_class(Element_on_press(button("Zainstaluj na telefonie"), "start_phone"), "primary"), !phone_ready(st)),
+        Element_disabled(Element_class(Element_on_press(button("Anuluj"), "cancel"), "danger"), !st.busy)
+    ])))
+    return column(kids(parts))
+end
+
+fn phone_status(st: St) -> string is
+    let m: string = phone_mode(st)
+    if st.phones.len() == 0 is return "Nie wykryto urządzeń. Włącz tryb fastboot lub debugowanie USB i kliknij Wykryj." end
+    if m == "fastboot" is
+        if st.unlocked == "yes" is return "Tryb fastboot, bootloader odblokowany." end
+        if st.unlocked == "no" is return "Bootloader ZABLOKOWANY - odblokuj go przed instalacją." end
+        return "Tryb fastboot (stan bootloadera nieznany)."
+    end
+    if m == "adb:unauthorized" is return "Zatwierdź debugowanie USB na telefonie." end
+    return "Tryb: " + m
+end
+
+fn view(st: St) -> Element is
+    let mut body: Element = view_usb(st)
+    if st.tab == 1 is body = view_phone(st) end
+    if st.tab == 2 is
+        body = column(kids([
+            Element_max_height(scrollable(text(st.log)), 420.0),
+            Element_on_press(button("Wyczyść dziennik"), "clear_log")
+        ]))
+    end
+    let mut priv: string = "uruchomiono jako zwykły użytkownik - zapis na nośnik poprosi o hasło (pkexec)"
+    if st.as_root is priv = "uruchomiono jako root" end
+    return Element_fill_all(Element_padding(Element_spacing(column(kids([
+        heading("LegendaryOS Media Writer"),
+        Element_on_select(tabs(ls(["Nośnik USB", "Telefon", "Dziennik"]), st.tab), "tab"),
+        body,
+        progress_bar(conv::int_to_float(st.percent), 0.0, 100.0),
+        text(st.status),
+        note(priv)
+    ])), 12.0), 18.0))
+end
+
+;; ------------------------------------------------------------ zdarzenia
+
+fn handle(app: App, st: St, m: Message) is
+    let id: string = Message_get_id(m)
+    let t: string = Message_get_text(m)
+    if id == "tab" is st.tab = Message_get_idx(m)
+    elsif id == "iso" is set_iso(st, t)
+    elsif id == "iso_pick" is set_iso(st, t)
+    elsif id == "dev" is st.dev_label = t
+    elsif id == "refresh" is refresh_disks(st)
+    elsif id == "verify" is st.verify = Message_get_flag(m)
+    elsif id == "ack" is st.ack = Message_get_flag(m)
+    elsif id == "sha" is st.expect_sha = t
+    elsif id == "start_usb" is
+        if usb_ready(st) is start_usb(app, st) end
+    elsif id == "cancel" is cancel(app, st)
+    elsif id == "step" is on_step(app, st, m)
+    elsif id == "tick" is on_tick(app, st)
+    elsif id == "scan" is
+        st.found = []
+        for p in str::split(t, "\n") is
+            if !str::is_blank(p) && st.found.len() < 25 is st.found.push(p) end
+        end
+    elsif id == "detect" is detect(app, st)
+    elsif id == "fb_list" is on_detect(st, m, "fastboot", "fastboot")
+    elsif id == "adb_list" is on_detect(st, m, "adb", "adb")
+    elsif id == "phone" is
+        st.phone_label = t
+        st.unlocked = ""
+        if phone_mode(st) == "fastboot" is
+            App_task_run(app, "unlocked", "fastboot", ls(["-s", phone_serial(st), "getvar", "unlocked"]))
+        end
+    elsif id == "unlocked" is st.unlocked = logic::getvar_value(Message_get_text(m) + "\n" + Message_get_text2(m), "unlocked")
+    elsif id == "adb_bl" is
+        logln(st, "== adb reboot bootloader")
+        App_task_run(app, "adb_bl_done", "adb", ls(["-s", phone_serial(st), "reboot", "bootloader"]))
+    elsif id == "adb_bl_done" is
+        st.status = "Telefon restartuje do bootloadera - kliknij Wykryj urządzenia."
+    elsif id == "img" is st.img = t
+    elsif id == "vbmeta" is st.vbmeta = t
+    elsif id == "wipe" is st.wipe = Message_get_flag(m)
+    elsif id == "ack_phone" is st.ack_phone = Message_get_flag(m)
+    elsif id == "start_phone" is
+        if phone_ready(st) is start_phone(app, st) end
+    elsif id == "clear_log" is st.log = ""
+    end
+end
+
+fn pump(app: App, st: St) is
+    let msgs: List_Message = App_frame1(app, view(st))
+    let n: int = List_Message_len(msgs)
+    let mut i: int = 0
+    while i < n is
+        handle(app, st, List_Message_get(msgs, i))
+        i += 1
+    end
+end
+
+fn start_scan(app: App) is
+    let home: string = env::home()
+    App_task_scan(app, "scan", ls([home + "/Downloads", home + "/Pobrane", home + "/Desktop", home]), ls([".iso", ".img"]), 1)
+end
+
+;; ------------------------------------------------------------ autotest (GUI headless)
+;;   GUI_BACKEND=headless ./legendaryos-media-writer --selftest
+;; Prawdziwy dd/cmp/sha256sum na plikach tymczasowych + falszywe fastboot/adb w PATH.
+
+fn check(name: string, ok: bool) -> int is
+    if ok is
+        println("PASS  " + name)
+        return 0
+    end
+    println("FAIL  " + name)
+    return 1
+end
+
+fn wait_idle(app: App, st: St) is
+    let mut n: int = 0
+    while st.busy && n < 1500 is
+        pump(app, st)
+        time::sleep_ms(20)
+        n += 1
+    end
+end
+
+fn pump_n(app: App, st: St, k: int) is
+    let mut i: int = 0
+    while i < k is
+        pump(app, st)
+        time::sleep_ms(30)
+        i += 1
+    end
+end
+
+fn selftest() -> int is
+    let dir: string = env::temp_dir() + "/lmw-selftest-" + to_string(os::pid())
+    fs::mkdir(dir)
+    fs::mkdir(dir + "/bin")
+    let iso: string = dir + "/legendaryos.iso"
+    let dev: string = dir + "/fakedev.img"
+    process::run_args("sh", ["-c", "head -c 20971520 /dev/urandom > \"$1\"; truncate -s 32M \"$2\"", "sh", iso, dev])
+    let fake: string = "#!/bin/sh\necho \"$@\" >> " + dir + "/calls.log\ncase \"$*\" in\n  *\"devices\"*) printf 'List of devices attached\\nSER1\\tfastboot\\n';;\n  *is-userspace*) echo 'is-userspace: yes' >&2;;\n  *unlocked*) echo 'unlocked: yes' >&2;;\nesac\nexit 0\n"
+    fs::write(dir + "/bin/fastboot", fake)
+    fs::write(dir + "/bin/adb", fake)
+    process::run_args("chmod", ["+x", dir + "/bin/fastboot", dir + "/bin/adb"])
+    env::set("PATH", dir + "/bin:" + env::get("PATH"))
+
+    let mut fails: int = 0
+    let app: App = app_new("selftest", 800, 600)
+    let st: St = new_state()
+    st.as_root = true
+    set_iso(st, iso)
+    fails += check("obraz .iso rozpoznany", st.iso_ok)
+    set_iso(st, dir + "/nie-ma.iso")
+    fails += check("brak pliku odrzucony", !st.iso_ok)
+    set_iso(st, iso)
+
+    ;; --- zapis USB: dd + postep + cmp
+    st.total = fs::size(iso)
+    start_plan(app, st, logic::usb_steps(iso, dev, st.prog_file, true, true), "usb")
+    wait_idle(app, st)
+    fails += check("zapis USB zakonczony sukcesem: " + st.status, st.status.starts_with("Gotowe") && st.percent == 100)
+    let cmp: string = process::run_args("sh", ["-c", "cmp -n 20971520 \"$1\" \"$2\" && echo SAME", "sh", iso, dev])
+    fails += check("zawartosc nosnika identyczna z obrazem", str::trim(cmp) == "SAME")
+
+    ;; --- zla suma SHA-256 blokuje zapis
+    st.expect_sha = "0000000000000000000000000000000000000000000000000000000000000000"
+    start_plan(app, st, [logic::Step { title: "sha", cmd: "sha256sum", args: [iso], writes: false }], "usb")
+    wait_idle(app, st)
+    fails += check("zla suma SHA-256 wykryta", st.status.contains("NIE zgadza"))
+    let good: string = logic::first_token(process::run_args("sha256sum", [iso]))
+    st.expect_sha = good
+    start_plan(app, st, [logic::Step { title: "sha", cmd: "sha256sum", args: [iso], writes: false }], "usb")
+    wait_idle(app, st)
+    fails += check("poprawna suma SHA-256 przechodzi", st.status.starts_with("Gotowe"))
+
+    ;; --- blad kroku zatrzymuje plan
+    start_plan(app, st, [logic::Step { title: "pada", cmd: "false", args: [], writes: false }, logic::Step { title: "nie ma byc", cmd: "true", args: [], writes: false }], "usb")
+    wait_idle(app, st)
+    fails += check("blad kroku przerywa plan", st.status.starts_with("Błąd") && st.cur == 0)
+
+    ;; --- anulowanie
+    start_plan(app, st, [logic::Step { title: "dlugi", cmd: "sleep", args: ["30"], writes: false }], "usb")
+    pump_n(app, st, 3)
+    st.phase = "none"
+    st.cancelled = true
+    process::run_args("pkill", ["-x", "sleep"])
+    wait_idle(app, st)
+    fails += check("anulowanie konczy operacje", st.status == "Anulowano.")
+
+    ;; --- wykrywanie telefonu (zdarzenie z GUI -> task -> parser)
+    App_post(app, "detect", "")
+    pump_n(app, st, 40)
+    fails += check("wykryto telefon w trybie fastboot", st.phones.len() >= 1 && phone_mode(st) == "fastboot")
+    App_post(app, "phone", st.phone_label)
+    pump_n(app, st, 40)
+    fails += check("bootloader odblokowany rozpoznany", st.unlocked == "yes")
+
+    ;; --- instalacja przez fastboot
+    fs::write(dir + "/system.img", "x")
+    fs::write(dir + "/vbmeta.img", "x")
+    st.img = dir + "/system.img"
+    st.vbmeta = dir + "/vbmeta.img"
+    st.ack_phone = true
+    fails += check("przycisk instalacji telefonu gotowy", phone_ready(st))
+    start_phone(app, st)
+    wait_idle(app, st)
+    fails += check("instalacja przez fastboot zakonczona: " + st.status, st.status.starts_with("Gotowe"))
+    let calls: string = fs::read(dir + "/calls.log")
+    fails += check("fastboot wywolany z flash system", calls.contains("flash system " + dir + "/system.img"))
+    fails += check("fastboot dostal -s SER1", calls.contains("-s SER1 flash"))
+    fails += check("wykonano wipe -w", calls.contains("-w"))
+    fs::rmdir_all(dir)
+    println("")
+    if fails == 0 is
+        println("SELFTEST: OK")
+    else is
+        println("SELFTEST: BLEDY: " + to_string(fails))
+    end
+    return fails
+end
+
+fn main() is
+    for a in env::args() is
+        if a == "--selftest" is
+            let f: int = selftest()
+            if f != 0 is exit(1) end
+            return
+        end
+    end
+    let app: App = app_new("LegendaryOS Media Writer", 880, 760)
+    App_set_theme(app, theme_dark())
+    let st: St = new_state()
+    refresh_disks(st)
+    start_scan(app)
+    while App_running(app) is
+        pump(app, st)
+    end
+    fs::remove(st.prog_file)
+end
